@@ -22,6 +22,9 @@ typedef struct {
     long val_int;
     double val_float;
     bool es_auxiliar;
+    bool es_acceso_dinamico;
+    char idx_lexema[64];
+    char obj_lexema[128];
 } OperandoWAT;
 
 typedef struct {
@@ -42,11 +45,14 @@ static int off_err_overflow_int = 0;
 static int len_err_overflow_int = 0;
 static int off_err_recursion = 0;
 static int len_err_recursion = 0;
+static int off_err_idx_range = 0;
+static int len_err_idx_range = 0;
 
 static const char *MSG_ERR_DIV_ZERO = "Error en tiempo de ejecucion: Division por cero.\n";
 static const char *MSG_ERR_OVERFLOW_FLOAT = "Error en tiempo de ejecucion: Overflow en suma de punto flotante.\n";
 static const char *MSG_ERR_OVERFLOW_INT = "Error en tiempo de ejecucion: Overflow en producto de enteros.\n";
 static const char *MSG_ERR_RECURSION = "Error en tiempo de ejecucion: Recursion detectada en la funcion.\n";
+static const char *MSG_ERR_IDX_RANGE = "Error en tiempo de ejecucion: Indice posicional fuera de rango.\n";
 
 static int registrar_string_literal(const char *cadena);
 
@@ -65,6 +71,9 @@ static void inicializar_strings(void) {
 
     off_err_recursion = registrar_string_literal(MSG_ERR_RECURSION);
     len_err_recursion = strlen(MSG_ERR_RECURSION);
+
+    off_err_idx_range = registrar_string_literal(MSG_ERR_IDX_RANGE);
+    len_err_idx_range = strlen(MSG_ERR_IDX_RANGE);
 }
 
 static int registrar_string_literal(const char *cadena) {
@@ -143,8 +152,43 @@ static long parsear_entero_wat(const char *lexema) {
     return atol(buf);
 }
 
-static void emitir_carga_operando(FILE *f, const OperandoWAT *op, const char *nombre_ambito) {
-    (void)nombre_ambito;
+static void emitir_carga_operando(FILE *f, const OperandoWAT *op, TablaSimbolos *tabla) {
+    if (op->es_acceso_dinamico && tabla != NULL) {
+        Simbolo *s_obj = buscar_identificador_semantico(tabla, op->obj_lexema);
+        if (s_obj && s_obj->tipo_clase) {
+            Simbolo *cls = buscar_clase_por_tipo(tabla, s_obj->tipo_clase);
+            AtributoClase *attrs[64];
+            int n_attrs = recolectar_atributos_jerarquia(tabla, cls, attrs, 64);
+            if (n_attrs > 0) {
+                const char *wtype = (op->tipo == TIPO_SINGLEF) ? "f32" : "i32";
+                for (int k = 0; k < n_attrs - 1; k++) {
+                    char attr_id[256], attr_san[256];
+                    snprintf(attr_id, sizeof(attr_id), "%.115s__attr__%.115s", op->obj_lexema, attrs[k]->nombre);
+                    sanitizar_identificador(attr_id, attr_san, sizeof(attr_san));
+                    fprintf(f, "    local.get %s\n", op->idx_lexema);
+                    fprintf(f, "    i32.const %d\n", k);
+                    fprintf(f, "    i32.eq\n");
+                    fprintf(f, "    if (result %s)\n", wtype);
+                    fprintf(f, "      global.get %s\n", attr_san);
+                    fprintf(f, "    else\n");
+                }
+                {
+                    char attr_id[256], attr_san[256];
+                    snprintf(attr_id, sizeof(attr_id), "%.115s__attr__%.115s", op->obj_lexema, attrs[n_attrs - 1]->nombre);
+                    sanitizar_identificador(attr_id, attr_san, sizeof(attr_san));
+                    fprintf(f, "      global.get %s\n", attr_san);
+                }
+                for (int k = 0; k < n_attrs - 1; k++) {
+                    fprintf(f, "    end\n");
+                }
+                return;
+            }
+        }
+        if (op->tipo == TIPO_SINGLEF) fprintf(f, "    f32.const 0.0\n");
+        else fprintf(f, "    i32.const 0\n");
+        return;
+    }
+
     if (op->es_constante) {
         if (op->tipo == TIPO_SINGLEF) {
             fprintf(f, "    f32.const %g\n", op->val_float);
@@ -154,7 +198,7 @@ static void emitir_carga_operando(FILE *f, const OperandoWAT *op, const char *no
         return;
     }
 
-    if (op->es_auxiliar || strstr(op->lexema, "_aux_") != NULL) {
+    if (op->es_auxiliar) {
         fprintf(f, "    local.get %s\n", op->lexema);
         return;
     }
@@ -164,28 +208,14 @@ static void emitir_carga_operando(FILE *f, const OperandoWAT *op, const char *no
     fprintf(f, "    global.get %s\n", id_sanitizado);
 }
 
-static void emitir_guardado_operando(FILE *f, const char *lexema, const char *nombre_ambito) {
+static void emitir_guardado_operando(FILE *f, const OperandoWAT *dest, const char *nombre_ambito) {
     (void)nombre_ambito;
-    char id_sanitizado[128];
-    sanitizar_identificador(lexema, id_sanitizado, sizeof(id_sanitizado));
-
-    if (strstr(lexema, "_aux_") != NULL) {
-        fprintf(f, "    local.set %s\n", id_sanitizado);
+    if (dest->es_auxiliar) {
+        fprintf(f, "    local.set %s\n", dest->lexema);
     } else {
+        char id_sanitizado[128];
+        sanitizar_identificador(dest->lexema, id_sanitizado, sizeof(id_sanitizado));
         fprintf(f, "    global.set %s\n", id_sanitizado);
-    }
-}
-
-static void recolectar_atributos_clase(TablaSimbolos *ts, Simbolo *cls, AtributoClase **lista_attrs, int *cant) {
-    if (!cls || !lista_attrs || !cant) return;
-    for (int p = 0; p < cls->cant_padres; p++) {
-        Simbolo *padre = buscar_identificador_semantico(ts, cls->clases_padre[p]);
-        if (padre) recolectar_atributos_clase(ts, padre, lista_attrs, cant);
-    }
-    for (AtributoClase *at = cls->atributos; at != NULL; at = at->siguiente) {
-        if (*cant < 64) {
-            lista_attrs[(*cant)++] = at;
-        }
     }
 }
 
@@ -205,14 +235,11 @@ static bool traducir_polaca_a_wat(
 ) {
     if (!p || !f_out) return true;
 
-    char *cuerpo_buffer = malloc(BUFFER_SIZE);
-    if (!cuerpo_buffer) return false;
-    cuerpo_buffer[0] = '\0';
+    char *cuerpo_buffer = NULL;
     size_t cuerpo_len = 0;
 
     FILE *f_cuerpo = open_memstream(&cuerpo_buffer, &cuerpo_len);
     if (!f_cuerpo) {
-        free(cuerpo_buffer);
         return false;
     }
 
@@ -271,7 +298,7 @@ static bool traducir_polaca_a_wat(
 
     int block_open_at[MAX_CELDAS][8];
     int count_block_open[MAX_CELDAS];
-    int count_block_close[MAX_CELDAS];
+    int count_block_close[MAX_CELDAS + 1];
 
     int loop_open_at[MAX_CELDAS][8];
     int count_loop_open[MAX_CELDAS];
@@ -297,30 +324,77 @@ static bool traducir_polaca_a_wat(
         }
     }
 
+    int start_b_salto[128];
     for (int s = 0; s < cant_saltos; s++) {
-        if (!saltos[s].es_backward) {
-            int dest = saltos[s].celda_destino;
-            int orig = saltos[s].celda_origen;
+        start_b_salto[s] = saltos[s].celda_origen;
+    }
 
-            int start_b = orig;
+    bool cambio_anidamiento = true;
+    while (cambio_anidamiento) {
+        cambio_anidamiento = false;
+        for (int s = 0; s < cant_saltos; s++) {
+            if (saltos[s].es_backward) continue;
+            int dest = saltos[s].celda_destino;
+            int start_b = start_b_salto[s];
+
             for (int l = 0; l < cant_saltos; l++) {
                 if (saltos[l].es_backward) {
                     int l_start = saltos[l].celda_destino;
                     int l_end = saltos[l].celda_origen;
-                    if (orig >= l_start && orig <= l_end && dest > l_end) {
-                        if (l_start < start_b) {
-                            start_b = l_start;
-                        }
+                    if (start_b >= l_start && start_b <= l_end && dest > l_end && l_start < start_b) {
+                        start_b = l_start;
+                        cambio_anidamiento = true;
+                    }
+                } else if (l != s) {
+                    int other_start = start_b_salto[l];
+                    int other_dest = saltos[l].celda_destino;
+                    if (start_b >= other_start && start_b < other_dest && dest > other_dest && other_start < start_b) {
+                        start_b = other_start;
+                        cambio_anidamiento = true;
                     }
                 }
             }
+            start_b_salto[s] = start_b;
+        }
+    }
 
-            if (start_b >= 0 && start_b < MAX_CELDAS && dest >= 0 && dest < MAX_CELDAS) {
-                if (count_block_open[start_b] < 8) {
-                    block_open_at[start_b][count_block_open[start_b]++] = dest;
+    int unique_block_start[MAX_CELDAS + 1];
+    for (int i = 0; i <= MAX_CELDAS; i++) {
+        unique_block_start[i] = -1;
+    }
+
+    for (int s = 0; s < cant_saltos; s++) {
+        if (!saltos[s].es_backward) {
+            int dest = saltos[s].celda_destino;
+            int start_b = start_b_salto[s];
+            if (start_b >= 0 && start_b < MAX_CELDAS && dest >= 0 && dest <= MAX_CELDAS) {
+                if (unique_block_start[dest] == -1 || start_b < unique_block_start[dest]) {
+                    unique_block_start[dest] = start_b;
                 }
-                if (count_block_close[dest] < 8) {
-                    count_block_close[dest]++;
+            }
+        }
+    }
+
+    for (int dest = 0; dest <= MAX_CELDAS; dest++) {
+        int start_b = unique_block_start[dest];
+        if (start_b >= 0) {
+            if (count_block_open[start_b] < 8) {
+                block_open_at[start_b][count_block_open[start_b]++] = dest;
+            }
+            if (count_block_close[dest] < 8) {
+                count_block_close[dest]++;
+            }
+        }
+    }
+
+    /* Ordenar aperturas en la misma celda por destino descendente (bloque externo primero) */
+    for (int i = 0; i < MAX_CELDAS; i++) {
+        for (int a = 0; a < count_block_open[i]; a++) {
+            for (int b = a + 1; b < count_block_open[i]; b++) {
+                if (block_open_at[i][b] > block_open_at[i][a]) {
+                    int tmp = block_open_at[i][a];
+                    block_open_at[i][a] = block_open_at[i][b];
+                    block_open_at[i][b] = tmp;
                 }
             }
         }
@@ -396,10 +470,6 @@ static bool traducir_polaca_a_wat(
                     op.es_constante = true;
                     op.tipo = TIPO_CADENA;
                     registrar_string_literal(s->lexema);
-                } else if (s->uso == USO_VARIABLE_COMPTIME && s->valor_comptime_valido) {
-                    op.es_constante = true;
-                    op.val_int = s->valor_int;
-                    op.val_float = s->valor_float;
                 } else {
                     op.es_constante = false;
                 }
@@ -437,19 +507,18 @@ static bool traducir_polaca_a_wat(
                             Simbolo *s_dest = buscar_identificador_semantico(tabla, destino.lexema);
                             Simbolo *s_src = buscar_identificador_semantico(tabla, fuente.lexema);
                             if (s_dest && s_src && s_dest->tipo_clase && s_src->tipo_clase) {
-                                Simbolo *cls_dest = buscar_identificador_semantico(tabla, s_dest->tipo_clase);
-                                Simbolo *cls_src = buscar_identificador_semantico(tabla, s_src->tipo_clase);
+                                Simbolo *cls_dest = buscar_clase_por_tipo(tabla, s_dest->tipo_clase);
+                                Simbolo *cls_src = buscar_clase_por_tipo(tabla, s_src->tipo_clase);
                                 AtributoClase *attrs_d[64];
                                 AtributoClase *attrs_s[64];
-                                int nd = 0, ns = 0;
-                                recolectar_atributos_clase(tabla, cls_dest, attrs_d, &nd);
-                                recolectar_atributos_clase(tabla, cls_src, attrs_s, &ns);
+                                int nd = recolectar_atributos_jerarquia(tabla, cls_dest, attrs_d, 64);
+                                int ns = recolectar_atributos_jerarquia(tabla, cls_src, attrs_s, 64);
                                 int n_copy = (nd < ns) ? nd : ns;
                                 for (int k = 0; k < n_copy; k++) {
                                     char id_d[256], id_s[256];
                                     char san_d[256], san_s[256];
-                                    snprintf(id_d, sizeof(id_d), "%.120s:%.120s", destino.lexema, attrs_d[k]->nombre);
-                                    snprintf(id_s, sizeof(id_s), "%.120s:%.120s", fuente.lexema, attrs_s[k]->nombre);
+                                    snprintf(id_d, sizeof(id_d), "%.115s__attr__%.115s", destino.lexema, attrs_d[k]->nombre);
+                                    snprintf(id_s, sizeof(id_s), "%.115s__attr__%.115s", fuente.lexema, attrs_s[k]->nombre);
                                     sanitizar_identificador(id_d, san_d, sizeof(san_d));
                                     sanitizar_identificador(id_s, san_s, sizeof(san_s));
                                     fprintf(f_cuerpo, "    global.get %s\n", san_s);
@@ -468,8 +537,52 @@ static bool traducir_polaca_a_wat(
                                 hubo_error_tipos = true;
                             }
 
-                            emitir_carga_operando(f_cuerpo, &fuente, p->nombre);
-                            emitir_guardado_operando(f_cuerpo, destino.lexema, p->nombre);
+                            if (destino.es_acceso_dinamico) {
+                                char val_aux[64];
+                                if (destino.tipo == TIPO_SINGLEF) {
+                                    cant_aux_float++;
+                                    snprintf(val_aux, sizeof(val_aux), "$_aux_float_%d", cant_aux_float);
+                                } else {
+                                    cant_aux_int++;
+                                    snprintf(val_aux, sizeof(val_aux), "$_aux_int_%d", cant_aux_int);
+                                }
+                                emitir_carga_operando(f_cuerpo, &fuente, tabla);
+                                fprintf(f_cuerpo, "    local.set %s\n", val_aux);
+
+                                Simbolo *s_obj = buscar_identificador_semantico(tabla, destino.obj_lexema);
+                                if (s_obj && s_obj->tipo_clase) {
+                                    Simbolo *cls = buscar_clase_por_tipo(tabla, s_obj->tipo_clase);
+                                    AtributoClase *attrs[64];
+                                    int n_attrs = recolectar_atributos_jerarquia(tabla, cls, attrs, 64);
+                                    if (n_attrs > 0) {
+                                        for (int k = 0; k < n_attrs - 1; k++) {
+                                            char attr_id[256], attr_san[256];
+                                            snprintf(attr_id, sizeof(attr_id), "%.115s__attr__%.115s", destino.obj_lexema, attrs[k]->nombre);
+                                            sanitizar_identificador(attr_id, attr_san, sizeof(attr_san));
+                                            fprintf(f_cuerpo, "    local.get %s\n", destino.idx_lexema);
+                                            fprintf(f_cuerpo, "    i32.const %d\n", k);
+                                            fprintf(f_cuerpo, "    i32.eq\n");
+                                            fprintf(f_cuerpo, "    if\n");
+                                            fprintf(f_cuerpo, "      local.get %s\n", val_aux);
+                                            fprintf(f_cuerpo, "      global.set %s\n", attr_san);
+                                            fprintf(f_cuerpo, "    else\n");
+                                        }
+                                        {
+                                            char attr_id[256], attr_san[256];
+                                            snprintf(attr_id, sizeof(attr_id), "%.115s__attr__%.115s", destino.obj_lexema, attrs[n_attrs - 1]->nombre);
+                                            sanitizar_identificador(attr_id, attr_san, sizeof(attr_san));
+                                            fprintf(f_cuerpo, "      local.get %s\n", val_aux);
+                                            fprintf(f_cuerpo, "      global.set %s\n", attr_san);
+                                        }
+                                        for (int k = 0; k < n_attrs - 1; k++) {
+                                            fprintf(f_cuerpo, "    end\n");
+                                        }
+                                    }
+                                }
+                            } else {
+                                emitir_carga_operando(f_cuerpo, &fuente, tabla);
+                                emitir_guardado_operando(f_cuerpo, &destino, p->nombre);
+                            }
                         }
                     }
                 }
@@ -492,7 +605,7 @@ static bool traducir_polaca_a_wat(
                         char aux_nombre[64];
                         snprintf(aux_nombre, sizeof(aux_nombre), "$_aux_float_%d", cant_aux_float);
 
-                        emitir_carga_operando(f_cuerpo, &operando, p->nombre);
+                        emitir_carga_operando(f_cuerpo, &operando, tabla);
                         fprintf(f_cuerpo, "    f32.convert_i32_s\n");
                         fprintf(f_cuerpo, "    local.set %s\n", aux_nombre);
 
@@ -538,7 +651,7 @@ static bool traducir_polaca_a_wat(
                         /* Control de división por cero */
                         if (strcmp(op_str, "/") == 0) {
                             if (tipo_res == TIPO_SINGLEF) {
-                                emitir_carga_operando(f_cuerpo, &op2, p->nombre);
+                                emitir_carga_operando(f_cuerpo, &op2, tabla);
                                 fprintf(f_cuerpo, "    f32.const 0.0\n");
                                 fprintf(f_cuerpo, "    f32.eq\n");
                                 fprintf(f_cuerpo, "    if\n");
@@ -550,7 +663,7 @@ static bool traducir_polaca_a_wat(
                                 fprintf(f_cuerpo, "      unreachable\n");
                                 fprintf(f_cuerpo, "    end\n");
                             } else {
-                                emitir_carga_operando(f_cuerpo, &op2, p->nombre);
+                                emitir_carga_operando(f_cuerpo, &op2, tabla);
                                 fprintf(f_cuerpo, "    i32.eqz\n");
                                 fprintf(f_cuerpo, "    if\n");
                                 fprintf(f_cuerpo, "      i32.const %d\n", off_err_div_zero);
@@ -563,8 +676,8 @@ static bool traducir_polaca_a_wat(
                             }
                         }
 
-                        emitir_carga_operando(f_cuerpo, &op1, p->nombre);
-                        emitir_carga_operando(f_cuerpo, &op2, p->nombre);
+                        emitir_carga_operando(f_cuerpo, &op1, tabla);
+                        emitir_carga_operando(f_cuerpo, &op2, tabla);
 
                         if (tipo_res == TIPO_SINGLEF) {
                             if (strcmp(op_str, "+") == 0) {
@@ -662,8 +775,8 @@ static bool traducir_polaca_a_wat(
                         char aux_nombre[64];
                         snprintf(aux_nombre, sizeof(aux_nombre), "$_aux_int_%d", cant_aux_int);
 
-                        emitir_carga_operando(f_cuerpo, &op1, p->nombre);
-                        emitir_carga_operando(f_cuerpo, &op2, p->nombre);
+                        emitir_carga_operando(f_cuerpo, &op1, tabla);
+                        emitir_carga_operando(f_cuerpo, &op2, tabla);
 
                         if (op1.tipo == TIPO_SINGLEF || op2.tipo == TIPO_SINGLEF) {
                             if (strcmp(op_str, "<") == 0) fprintf(f_cuerpo, "    f32.lt\n");
@@ -702,10 +815,10 @@ static bool traducir_polaca_a_wat(
                             fprintf(f_cuerpo, "    i32.const %d\n", len);
                             fprintf(f_cuerpo, "    call $pout_str\n");
                         } else if (operando.tipo == TIPO_SINGLEF) {
-                            emitir_carga_operando(f_cuerpo, &operando, p->nombre);
+                            emitir_carga_operando(f_cuerpo, &operando, tabla);
                             fprintf(f_cuerpo, "    call $pout_float\n");
                         } else {
-                            emitir_carga_operando(f_cuerpo, &operando, p->nombre);
+                            emitir_carga_operando(f_cuerpo, &operando, tabla);
                             fprintf(f_cuerpo, "    call $pout_int\n");
                         }
                     }
@@ -718,7 +831,20 @@ static bool traducir_polaca_a_wat(
                     }
                     if (tope_pila >= 1) {
                         OperandoWAT ret_val = pila_operandos[--tope_pila];
-                        emitir_carga_operando(f_cuerpo, &ret_val, p->nombre);
+                        if (!es_main && s_func) {
+                            TipoDato ret_esperado = (s_func->tipo_retorno != TIPO_NO_ASIGNADO) ? s_func->tipo_retorno : s_func->tipo;
+                            if (ret_esperado != TIPO_NO_ASIGNADO && ret_val.tipo != TIPO_NO_ASIGNADO && ret_esperado != ret_val.tipo) {
+                                registrar_error(
+                                    ETAPA_CODIGO_INTERMEDIO,
+                                    elem->linea,
+                                    "Incompatibilidad de tipos en RET: se esperaba '%s' pero se retorno '%s'.",
+                                    tipo_dato_a_string(ret_esperado),
+                                    tipo_dato_a_string(ret_val.tipo)
+                                );
+                                hubo_error_tipos = true;
+                            }
+                        }
+                        emitir_carga_operando(f_cuerpo, &ret_val, tabla);
                     }
                     fprintf(f_cuerpo, "    return\n");
                 }
@@ -762,7 +888,7 @@ static bool traducir_polaca_a_wat(
                         OperandoWAT cond = pila_operandos[--tope_pila];
                         int d = dest.val_int;
 
-                        emitir_carga_operando(f_cuerpo, &cond, p->nombre);
+                        emitir_carga_operando(f_cuerpo, &cond, tabla);
                         fprintf(f_cuerpo, "    i32.eqz\n");
                         fprintf(f_cuerpo, "    br_if $b_%d\n", d);
                     }
@@ -785,16 +911,16 @@ static bool traducir_polaca_a_wat(
                         Simbolo *s_obj = buscar_identificador_semantico(tabla, obj.lexema);
                         TipoDato tipo_attr = TIPO_INTEGER;
                         if (s_obj && s_obj->tipo_clase) {
-                            Simbolo *cls = buscar_identificador_semantico(tabla, s_obj->tipo_clase);
+                            Simbolo *cls = buscar_clase_por_tipo(tabla, s_obj->tipo_clase);
                             ResultadoBusquedaMiembro res_m;
-                            if (resolver_miembro_herencia(tabla, cls, attr_name, elem->linea, &res_m)) {
+                            if (resolver_miembro_herencia_silencioso(tabla, cls, attr_name, &res_m)) {
                                 tipo_attr = res_m.tipo;
                             }
                         }
                         OperandoWAT res;
                         memset(&res, 0, sizeof(res));
                         res.tipo = tipo_attr;
-                        snprintf(res.lexema, sizeof(res.lexema), "%.120s:%.120s", obj.lexema, attr_name);
+                        snprintf(res.lexema, sizeof(res.lexema), "%.115s__attr__%.115s", obj.lexema, attr_name);
                         res.es_constante = false;
                         res.es_auxiliar = false;
                         if (tope_pila < MAX_OPERANDOS) {
@@ -806,26 +932,62 @@ static bool traducir_polaca_a_wat(
                     if (tope_pila >= 2) {
                         OperandoWAT obj = pila_operandos[--tope_pila];
                         OperandoWAT idx_op = pila_operandos[--tope_pila];
-                        int idx = (int)idx_op.val_int;
                         Simbolo *s_obj = buscar_identificador_semantico(tabla, obj.lexema);
-                        TipoDato tipo_attr = TIPO_INTEGER;
-                        const char *attr_name = "attr";
+                        AtributoClase *attrs[64];
+                        int n_attrs = 0;
                         if (s_obj && s_obj->tipo_clase) {
-                            Simbolo *cls = buscar_identificador_semantico(tabla, s_obj->tipo_clase);
-                            AtributoClase *attrs[64];
-                            int n_attrs = 0;
-                            recolectar_atributos_clase(tabla, cls, attrs, &n_attrs);
+                            Simbolo *cls = buscar_clase_por_tipo(tabla, s_obj->tipo_clase);
+                            n_attrs = recolectar_atributos_jerarquia(tabla, cls, attrs, 64);
+                        }
+
+                        OperandoWAT res;
+                        memset(&res, 0, sizeof(res));
+
+                        if (idx_op.es_constante) {
+                            int idx = (int)idx_op.val_int;
+                            TipoDato tipo_attr = TIPO_INTEGER;
+                            const char *attr_name = "attr";
                             if (idx >= 0 && idx < n_attrs) {
                                 tipo_attr = attrs[idx]->tipo;
                                 attr_name = attrs[idx]->nombre;
                             }
+                            res.tipo = tipo_attr;
+                            snprintf(res.lexema, sizeof(res.lexema), "%.115s__attr__%.115s", obj.lexema, attr_name);
+                            res.es_constante = false;
+                            res.es_auxiliar = false;
+                            res.es_acceso_dinamico = false;
+                        } else {
+                            cant_aux_int++;
+                            char idx_aux[64];
+                            snprintf(idx_aux, sizeof(idx_aux), "$_aux_int_%d", cant_aux_int);
+                            emitir_carga_operando(f_cuerpo, &idx_op, tabla);
+                            fprintf(f_cuerpo, "    local.set %s\n", idx_aux);
+
+                            /* Control de rango en tiempo de ejecución */
+                            fprintf(f_cuerpo, "    local.get %s\n", idx_aux);
+                            fprintf(f_cuerpo, "    i32.const 0\n");
+                            fprintf(f_cuerpo, "    i32.lt_s\n");
+                            fprintf(f_cuerpo, "    local.get %s\n", idx_aux);
+                            fprintf(f_cuerpo, "    i32.const %d\n", n_attrs);
+                            fprintf(f_cuerpo, "    i32.ge_s\n");
+                            fprintf(f_cuerpo, "    i32.or\n");
+                            fprintf(f_cuerpo, "    if\n");
+                            fprintf(f_cuerpo, "      i32.const %d\n", off_err_idx_range);
+                            fprintf(f_cuerpo, "      i32.const %d\n", len_err_idx_range);
+                            fprintf(f_cuerpo, "      call $pout_str\n");
+                            fprintf(f_cuerpo, "      i32.const 1\n");
+                            fprintf(f_cuerpo, "      call $error_exit\n");
+                            fprintf(f_cuerpo, "      unreachable\n");
+                            fprintf(f_cuerpo, "    end\n");
+
+                            res.tipo = (n_attrs > 0) ? attrs[0]->tipo : TIPO_INTEGER;
+                            res.es_constante = false;
+                            res.es_auxiliar = false;
+                            res.es_acceso_dinamico = true;
+                            strncpy(res.idx_lexema, idx_aux, sizeof(res.idx_lexema) - 1);
+                            strncpy(res.obj_lexema, obj.lexema, sizeof(res.obj_lexema) - 1);
                         }
-                        OperandoWAT res;
-                        memset(&res, 0, sizeof(res));
-                        res.tipo = tipo_attr;
-                        snprintf(res.lexema, sizeof(res.lexema), "%.120s:%.120s", obj.lexema, attr_name);
-                        res.es_constante = false;
-                        res.es_auxiliar = false;
+
                         if (tope_pila < MAX_OPERANDOS) {
                             pila_operandos[tope_pila++] = res;
                         }
@@ -842,9 +1004,22 @@ static bool traducir_polaca_a_wat(
         }
     }
 
+    if (p->tam <= MAX_CELDAS) {
+        for (int b = 0; b < count_block_close[p->tam]; b++) {
+            fprintf(f_cuerpo, "    )\n");
+        }
+    }
+
     if (!es_main) {
         fprintf(f_cuerpo, "\n    i32.const 0\n");
         fprintf(f_cuerpo, "    global.set $__en_ejecucion%s\n", func_id);
+
+        TipoDato ret_tipo = (s_func && s_func->tipo_retorno != TIPO_NO_ASIGNADO) ? s_func->tipo_retorno : (s_func ? s_func->tipo : TIPO_INTEGER);
+        if (ret_tipo == TIPO_SINGLEF) {
+            fprintf(f_cuerpo, "    f32.const 0.0\n");
+        } else if (ret_tipo != TIPO_VOID && ret_tipo != TIPO_NO_ASIGNADO) {
+            fprintf(f_cuerpo, "    i32.const 0\n");
+        }
     }
 
     fclose(f_cuerpo);
@@ -922,15 +1097,14 @@ bool generar_codigo_wat(TablaSimbolos *tabla, const char *archivo_salida) {
                 }
 
                 if (s->uso == USO_OBJETO && s->tipo_clase != NULL) {
-                    Simbolo *cls = buscar_identificador_semantico(tabla, s->tipo_clase);
+                    Simbolo *cls = buscar_clase_por_tipo(tabla, s->tipo_clase);
                     if (cls != NULL) {
                         AtributoClase *attrs[64];
-                        int n_attrs = 0;
-                        recolectar_atributos_clase(tabla, cls, attrs, &n_attrs);
+                        int n_attrs = recolectar_atributos_jerarquia(tabla, cls, attrs, 64);
                         for (int a = 0; a < n_attrs; a++) {
-                            char attr_id[128];
-                            char attr_san[128];
-                            snprintf(attr_id, sizeof(attr_id), "%s:%s", s->lexema, attrs[a]->nombre);
+                            char attr_id[256];
+                            char attr_san[256];
+                            snprintf(attr_id, sizeof(attr_id), "%.115s__attr__%.115s", s->lexema, attrs[a]->nombre);
                             sanitizar_identificador(attr_id, attr_san, sizeof(attr_san));
                             if (attrs[a]->tipo == TIPO_SINGLEF) {
                                 fprintf(f, "  (global %s (mut f32) (f32.const 0.0))\n", attr_san);
@@ -999,7 +1173,7 @@ bool generar_codigo_wat(TablaSimbolos *tabla, const char *archivo_salida) {
     fprintf(f, ")\n");
     fclose(f);
 
-    if (!exito_tipos) {
+    if (!exito_tipos || cantidad_errores() > 0) {
         remove(archivo_salida);
         return false;
     }

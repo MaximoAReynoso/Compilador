@@ -63,14 +63,13 @@ int as_consume_comment(int c, char *buffer, int *len){
     *len = 0;
     buffer[0] = '\0';
     yylineno++;
-    printf("\n");
     return 0;
 };
 
 int as_add_to_buffer(int c, char *buffer, int *len){
     if( c == '\n')
     yylineno++;
-    if (*len < 1023){
+    if (*len < 1022){
         buffer[*len] = c;
         (*len)++;
         buffer[*len] = '\0';
@@ -176,8 +175,10 @@ int as_emit_token_INT(int c, char *buffer, int *len){
         return OUT_OF_RANGE;
     }
     
-    buffer[*len] = 'i';
-    (*len)++;
+    if (*len < 1023) {
+        buffer[*len] = 'i';
+        (*len)++;
+    }
     buffer[*len] = '\0';
     yylval.simbolo = insertar_simbolo(tabla_actual, buffer, CTE);
     if (yylval.simbolo) {
@@ -235,7 +236,9 @@ int as_emit_token_string(int c, char *buffer, int *len){
             buffer[j++] = buffer[i];
         }
     }
-    buffer[j++] = '"';// comilla de cierre
+    if (j < 1023) {
+        buffer[j++] = '"';// comilla de cierre
+    }
     buffer[j] = '\0';
     *len = j;
 

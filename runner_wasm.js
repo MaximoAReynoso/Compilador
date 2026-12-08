@@ -10,12 +10,16 @@ async function runWasm(watPath) {
     let memory;
     const importObject = {
         env: {
-            pout_int: (val) => console.log("[SALIDA ENTERO]:", val),
-            pout_float: (val) => console.log("[SALIDA FLOAT]:", val),
+            pout_int: (val) => console.log(val),
+            pout_float: (val) => console.log(val),
             pout_str: (offset, len) => {
                 const bytes = new Uint8Array(memory.buffer, offset, len);
                 const str = new TextDecoder("utf8").decode(bytes);
-                process.stdout.write(str);
+                if (str.endsWith("\n")) {
+                    process.stdout.write(str);
+                } else {
+                    console.log(str);
+                }
             },
             error_exit: (code) => {
                 console.error("\n[RUNTIME ABORT] Codigo de error:", code);

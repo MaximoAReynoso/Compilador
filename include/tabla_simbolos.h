@@ -114,15 +114,20 @@ Simbolo *declarar_identificador(
 );
 
 /* Clases y herencia */
-bool clases_tienen_misma_estructura(Simbolo *c1, Simbolo *c2);
+Simbolo *buscar_clase_por_tipo(TablaSimbolos *ts, const char *tipo_clase);
+bool clase_hereda_de(TablaSimbolos *ts, Simbolo *cls, Simbolo *objetivo);
+int recolectar_atributos_jerarquia(TablaSimbolos *ts, Simbolo *cls, AtributoClase **lista_attrs, int max_attrs);
+bool clases_tienen_misma_estructura(TablaSimbolos *ts, Simbolo *c1, Simbolo *c2);
 
 typedef struct {
     char *nombre_clase_origen;
+    Simbolo *simbolo_clase_origen;
     TipoDato tipo;
     UsoSimbolo uso;
     Simbolo *simbolo_metodo;
 } ResultadoBusquedaMiembro;
 
 bool resolver_miembro_herencia(TablaSimbolos *ts, Simbolo *cls, const char *nombre, int linea, ResultadoBusquedaMiembro *res_final);
+bool resolver_miembro_herencia_silencioso(TablaSimbolos *ts, Simbolo *cls, const char *nombre, ResultadoBusquedaMiembro *res_final);
 
 #endif

@@ -1,0 +1,12 @@
+{
+  "name": "compilador",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Compilador",
+  "scripts": {
+    "run:wasm": "node runner_wasm.js final.wat"
+  },
+  "dependencies": {
+    "wabt": "^1.0.36"
+  }
+}

@@ -5,7 +5,7 @@
 #define YYBYACC 1
 #define YYMAJOR 2
 #define YYMINOR 0
-#define YYPATCH 20221106
+#define YYPATCH 20240109
 
 #define YYEMPTY        (-1)
 #define yyclearin      (yychar = YYEMPTY)
@@ -39,6 +39,7 @@ static int cant_vars_declaradas = 0;
 
 /* Contexto FROM - REPEAT */
 typedef struct {
+    bool es_condicional;
     Simbolo *id_control;
     long cte1_val;
     long cte2_val;
@@ -65,12 +66,29 @@ static long parsear_valor_entero(const char *lexema) {
     return strtol(buf, &endptr, 10);
 }
 
+static double parsear_valor_float(const char *lexema) {
+    if (!lexema) return 0.0;
+    char buf[64];
+    strncpy(buf, lexema, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    for (int i = 0; buf[i] != '\0'; i++) {
+        if (buf[i] == 's' || buf[i] == 'S') {
+            buf[i] = 'e';
+        }
+    }
+    return strtod(buf, NULL);
+}
+
 static Simbolo *pila_fn_decl[32];
+static bool pila_fn_tiene_ret[32];
 static int tope_fn_decl = 0;
 
 /* Orden de evaluación de parámetros */
 typedef struct {
     Simbolo *fn_simbolo;
+    Simbolo *obj_receptor;
+    Simbolo *cls_metodo;
+    bool error_ya_reportado;
     char *nombre_fn;
     Polaca *args_polaca[16];
     bool args_comptime[16];
@@ -83,15 +101,73 @@ typedef struct {
 static Invocacion pila_invocaciones[16];
 static int tope_invocaciones = 0;
 
-static void iniciar_invocacion(const char *nombre_fn, int linea) {
+static void iniciar_invocacion_simbolo(Simbolo *fn_simbolo, Simbolo *obj_receptor, Simbolo *cls_metodo, bool error_ya_reportado, const char *nombre_fn, int linea) {
     if (tope_invocaciones < 16) {
         Invocacion *inv = &pila_invocaciones[tope_invocaciones++];
         inv->nombre_fn = strdup(nombre_fn ? nombre_fn : "");
-        inv->fn_simbolo = buscar_identificador_semantico(obtener_tabla_simbolos(), nombre_fn);
+        inv->fn_simbolo = fn_simbolo;
+        inv->obj_receptor = obj_receptor;
+        inv->cls_metodo = cls_metodo;
+        inv->error_ya_reportado = error_ya_reportado;
         inv->cant_args = 0;
         inv->cant_orden = 0;
         inv->linea = linea;
     }
+}
+
+static void iniciar_invocacion(const char *nombre_fn, int linea) {
+    iniciar_invocacion_simbolo(
+        buscar_identificador_semantico(obtener_tabla_simbolos(), nombre_fn),
+        NULL,
+        NULL,
+        false,
+        nombre_fn,
+        linea
+    );
+}
+
+static void emitir_copia_atributos_metodo_rec(TablaSimbolos *ts, Simbolo *cls, Simbolo *obj, bool hacia_clase, int linea, Simbolo **visitados, int *cant_vis) {
+    if (!ts || !cls || !obj || *cant_vis >= 64) return;
+    for (int v = 0; v < *cant_vis; v++) {
+        if (visitados[v] == cls) return;
+    }
+    visitados[(*cant_vis)++] = cls;
+
+    for (int p = 0; p < cls->cant_padres; p++) {
+        Simbolo *padre = buscar_clase_por_tipo(ts, cls->clases_padre[p]);
+        if (padre) {
+            emitir_copia_atributos_metodo_rec(ts, padre, obj, hacia_clase, linea, visitados, cant_vis);
+        }
+    }
+    char ambito_cls[256];
+    snprintf(ambito_cls, sizeof(ambito_cls), "%s:%s",
+             cls->ambito ? cls->ambito : "main",
+             cls->nombre_original ? cls->nombre_original : cls->lexema);
+    for (AtributoClase *at = cls->atributos; at != NULL; at = at->siguiente) {
+        char *mangled_at = construir_mangled_name(at->nombre, ambito_cls);
+        Simbolo *s_attr = buscar_simbolo(ts, mangled_at);
+        free(mangled_at);
+        if (!s_attr) continue;
+        if (hacia_clase) {
+            polaca_emitir_simbolo(s_attr, linea);
+            polaca_emitir_simbolo(obj, linea);
+            polaca_emitir_operador(at->nombre, linea);
+            polaca_emitir_operador(".", linea);
+            polaca_emitir_operador(":=", linea);
+        } else {
+            polaca_emitir_simbolo(obj, linea);
+            polaca_emitir_operador(at->nombre, linea);
+            polaca_emitir_operador(".", linea);
+            polaca_emitir_simbolo(s_attr, linea);
+            polaca_emitir_operador(":=", linea);
+        }
+    }
+}
+
+static void emitir_copia_atributos_metodo(TablaSimbolos *ts, Simbolo *cls, Simbolo *obj, bool hacia_clase, int linea) {
+    Simbolo *visitados[64];
+    int cant_vis = 0;
+    emitir_copia_atributos_metodo_rec(ts, cls, obj, hacia_clase, linea, visitados, &cant_vis);
 }
 
 static void agregar_orden_invocacion(int val) {
@@ -103,19 +179,31 @@ static void agregar_orden_invocacion(int val) {
     }
 }
 
-static void finalizar_invocacion_con_orden(void) {
-    if (tope_invocaciones <= 0) return;
+static TipoDato finalizar_invocacion_con_orden(void) {
+    if (tope_invocaciones <= 0) return TIPO_NO_ASIGNADO;
     Invocacion inv = pila_invocaciones[--tope_invocaciones];
     Simbolo *fn = inv.fn_simbolo;
+    TipoDato tipo_ret = TIPO_NO_ASIGNADO;
 
     if (!fn) {
+        if (!inv.error_ya_reportado) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                inv.linea,
+                "Función o método '%s' no declarado o fuera de alcance.",
+                inv.nombre_fn ? inv.nombre_fn : "?"
+            );
+        }
+    } else if (fn->uso != USO_FUNCION) {
         registrar_error(
             ETAPA_SEMANTICO,
             inv.linea,
-            "Función o método '%s' no declarado o fuera de alcance.",
+            "El identificador '%s' no es una función invocable.",
             inv.nombre_fn ? inv.nombre_fn : "?"
         );
+        fn = NULL;
     } else {
+        tipo_ret = (fn->tipo_retorno != TIPO_NO_ASIGNADO) ? fn->tipo_retorno : fn->tipo;
         if (inv.cant_orden != fn->cant_parametros) {
             registrar_error(
                 ETAPA_SEMANTICO,
@@ -138,6 +226,9 @@ static void finalizar_invocacion_con_orden(void) {
         }
     }
 
+    bool orden_usado[16];
+    memset(orden_usado, 0, sizeof(orden_usado));
+
     for (int k = 0; k < inv.cant_orden; k++) {
         int idx = inv.orden[k] - 1;
         if (idx < 0 || (fn && idx >= fn->cant_parametros)) {
@@ -150,6 +241,19 @@ static void finalizar_invocacion_con_orden(void) {
                 inv.nombre_fn
             );
             continue;
+        }
+        if (idx < 16) {
+            if (orden_usado[idx]) {
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    inv.linea,
+                    "Índice de orden de evaluación %d duplicado en llamada a '%s'.",
+                    inv.orden[k],
+                    inv.nombre_fn
+                );
+                continue;
+            }
+            orden_usado[idx] = true;
         }
 
         Simbolo *s_formal = NULL;
@@ -204,21 +308,109 @@ static void finalizar_invocacion_con_orden(void) {
         }
     }
 
+    Simbolo *cls_copia = NULL;
+    if (fn != NULL && inv.obj_receptor != NULL) {
+        if (inv.cls_metodo != NULL) {
+            cls_copia = inv.cls_metodo;
+        } else if (inv.obj_receptor->tipo_clase != NULL) {
+            cls_copia = buscar_clase_por_tipo(obtener_tabla_simbolos(), inv.obj_receptor->tipo_clase);
+        }
+    }
+
+    if (cls_copia != NULL) {
+        emitir_copia_atributos_metodo(obtener_tabla_simbolos(), cls_copia, inv.obj_receptor, true, inv.linea);
+    }
+
     if (fn != NULL) {
         polaca_emitir_simbolo(fn, inv.linea);
     }
     polaca_emitir_operador("CALL", inv.linea);
 
+    if (cls_copia != NULL) {
+        emitir_copia_atributos_metodo(obtener_tabla_simbolos(), cls_copia, inv.obj_receptor, false, inv.linea);
+    }
+
     if (inv.nombre_fn) free(inv.nombre_fn);
+    return tipo_ret;
 }
 
 static Simbolo *clase_actual_declaracion = NULL;
+static int fn_depth_en_clase = 0;
 static char *lista_padres_declarados[16];
 static int cant_padres_declarados = 0;
 static int anidamiento_control_no_comptime = 0;
 static bool ultima_condicion_comptime = false;
-static bool pila_condicion_comptime[32];
-static int tope_condicion = 0;
+static bool ultima_condicion_valor = true;
+
+typedef struct {
+    bool es_comptime;
+    bool valor_cond;
+    bool en_else;
+} EstadoIfComptime;
+
+static EstadoIfComptime pila_if_comptime[32];
+static int tope_if_comptime = 0;
+
+static bool rama_comptime_activa(void) {
+    for (int i = 0; i < tope_if_comptime; i++) {
+        if (pila_if_comptime[i].es_comptime) {
+            bool activa = pila_if_comptime[i].en_else ? !pila_if_comptime[i].valor_cond : pila_if_comptime[i].valor_cond;
+            if (!activa) return false;
+        }
+    }
+    return true;
+}
+
+static void emitir_valor_comptime_o_simbolo(Simbolo *s, int linea);
+
+static void registrar_padres_clase(Simbolo *cls, int linea) {
+    if (cls == NULL || cant_padres_declarados <= 0) {
+        for (int p = 0; p < cant_padres_declarados; p++) {
+            free(lista_padres_declarados[p]);
+            lista_padres_declarados[p] = NULL;
+        }
+        cant_padres_declarados = 0;
+        return;
+    }
+
+    if (cls->cant_padres > 0) {
+        registrar_error(
+            ETAPA_SEMANTICO,
+            linea,
+            "Cláusula EXTENDS duplicada en la clase '%s'.",
+            cls->nombre_original ? cls->nombre_original : cls->lexema
+        );
+        for (int p = 0; p < cant_padres_declarados; p++) {
+            free(lista_padres_declarados[p]);
+            lista_padres_declarados[p] = NULL;
+        }
+        cant_padres_declarados = 0;
+        return;
+    }
+
+    TablaSimbolos *ts = obtener_tabla_simbolos();
+    cls->clases_padre = malloc(cant_padres_declarados * sizeof(char *));
+    cls->cant_padres = 0;
+    for (int p = 0; p < cant_padres_declarados; p++) {
+        Simbolo *padre = buscar_identificador_semantico(ts, lista_padres_declarados[p]);
+        if (!padre || padre->uso != USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, linea, "La clase base '%s' no está declarada o no es una clase válida.", lista_padres_declarados[p]);
+        } else if (padre == cls || clase_hereda_de(ts, padre, cls)) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                linea,
+                "Herencia cíclica detectada: la clase '%s' no puede heredar de '%s'.",
+                cls->nombre_original ? cls->nombre_original : cls->lexema,
+                lista_padres_declarados[p]
+            );
+        } else {
+            cls->clases_padre[cls->cant_padres++] = strdup(padre->lexema);
+        }
+        free(lista_padres_declarados[p]);
+        lista_padres_declarados[p] = NULL;
+    }
+    cant_padres_declarados = 0;
+}
 
 static void validar_compatibilidad_asignacion(Simbolo *dest, TipoDato tipo_expr, bool es_comptime, long val_int, double val_float, int linea) {
     if (!dest) return;
@@ -238,15 +430,29 @@ static void validar_compatibilidad_asignacion(Simbolo *dest, TipoDato tipo_expr,
                 "No se puede modificar la variable COMPTIME '%s' dentro de un contexto de control no determinable en tiempo de compilación.",
                 dest->nombre_original ? dest->nombre_original : dest->lexema
             );
-        } else {
+        } else if (rama_comptime_activa()) {
             dest->valor_comptime_valido = true;
             dest->valor_int = val_int;
             dest->valor_float = val_float;
         }
     }
 
-    if (dest->tipo != TIPO_NO_ASIGNADO && tipo_expr != TIPO_NO_ASIGNADO && dest->tipo != TIPO_CLASE && tipo_expr != TIPO_CLASE) {
-        if (dest->tipo == TIPO_SINGLEF && tipo_expr == TIPO_INTEGER) {
+    if (dest->tipo != TIPO_NO_ASIGNADO && tipo_expr != TIPO_NO_ASIGNADO) {
+        if (dest->tipo == TIPO_CLASE && tipo_expr != TIPO_CLASE) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                linea,
+                "Incompatibilidad de tipos en asignación: no se puede asignar '%s' a un objeto.",
+                tipo_dato_a_string(tipo_expr)
+            );
+        } else if (dest->tipo != TIPO_CLASE && tipo_expr == TIPO_CLASE) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                linea,
+                "Incompatibilidad de tipos en asignación: no se puede asignar un objeto a '%s'.",
+                tipo_dato_a_string(dest->tipo)
+            );
+        } else if (dest->tipo == TIPO_SINGLEF && tipo_expr == TIPO_INTEGER) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 linea,
@@ -261,13 +467,40 @@ static void validar_compatibilidad_asignacion(Simbolo *dest, TipoDato tipo_expr,
         }
     }
 }
+
+static void validar_asignacion_completa(Simbolo *dest, InfoExpr expr, int linea) {
+    if (!dest) return;
+    validar_compatibilidad_asignacion(dest, expr.tipo, expr.es_comptime, expr.val_int, expr.val_float, linea);
+
+    if (dest->uso == USO_OBJETO && dest->tipo == TIPO_CLASE && expr.tipo == TIPO_CLASE) {
+        Simbolo *orig = expr.simbolo_ref;
+        if (orig != NULL && orig->uso == USO_OBJETO && dest->tipo_clase && orig->tipo_clase) {
+            if (strcmp(dest->tipo_clase, orig->tipo_clase) != 0) {
+                Simbolo *cls_dest = buscar_clase_por_tipo(obtener_tabla_simbolos(), dest->tipo_clase);
+                Simbolo *cls_orig = buscar_clase_por_tipo(obtener_tabla_simbolos(), orig->tipo_clase);
+                if (!cls_dest || !cls_orig || !cls_dest->codigo_clase || !cls_orig->codigo_clase ||
+                    strcmp(cls_dest->codigo_clase, cls_orig->codigo_clase) != 0) {
+                    registrar_error(
+                        ETAPA_SEMANTICO,
+                        linea,
+                        "Asignación no permitida: el objeto '%s' (clase '%s') y el objeto '%s' (clase '%s') no poseen el mismo código de clase.",
+                        dest->nombre_original ? dest->nombre_original : dest->lexema,
+                        cls_dest && cls_dest->nombre_original ? cls_dest->nombre_original : dest->tipo_clase,
+                        orig->nombre_original ? orig->nombre_original : orig->lexema,
+                        cls_orig && cls_orig->nombre_original ? cls_orig->nombre_original : orig->tipo_clase
+                    );
+                }
+            }
+        }
+    }
+}
 #ifdef YYSTYPE
 #undef  YYSTYPE_IS_DECLARED
 #define YYSTYPE_IS_DECLARED 1
 #endif
 #ifndef YYSTYPE_IS_DECLARED
 #define YYSTYPE_IS_DECLARED 1
-#line 244 "src/gramatica.y"
+#line 477 "src/gramatica.y"
 typedef union YYSTYPE {
     struct Simbolo *simbolo;
     int val_int;
@@ -276,7 +509,7 @@ typedef union YYSTYPE {
     InfoExpr info_expr;
 } YYSTYPE;
 #endif /* !YYSTYPE_IS_DECLARED */
-#line 280 "y.tab.c"
+#line 513 "y.tab.c"
 
 /* compatibility with bison */
 #ifdef YYPARSE_PARAM
@@ -345,22 +578,22 @@ extern int YYPARSE_DECL();
 #define YYERRCODE 256
 typedef int YYINT;
 static const YYINT yylhs[] = {                           -1,
-    0,    0,    0,    0,   10,   10,   13,   13,   14,   14,
-   14,   14,   14,   19,   19,    1,    1,   15,   20,   20,
-   18,   16,   16,   16,   16,   21,   23,   22,   22,   22,
-   24,   24,   24,   26,   17,   25,   25,   29,   29,   27,
-   27,   27,   28,   28,   30,   30,   30,   31,   11,   11,
-   12,   12,   12,   12,   32,   32,   32,   32,   32,   37,
-   37,   33,   33,    4,    4,    4,   36,   36,   36,   36,
-    5,    5,    5,    5,    5,    6,    6,    6,    6,    6,
-    7,   38,    7,    8,    8,    8,    8,    8,    8,    8,
-   39,   39,   41,   40,   40,   44,   43,   43,   45,   45,
-   45,   45,   42,   47,   47,   48,   49,    9,   50,    9,
-   46,   46,    3,    3,    3,    3,    3,    3,    3,    3,
-    3,   34,   34,   34,   34,   51,   53,   53,   55,   52,
-   52,   35,   58,   58,   56,   56,   56,   56,   56,   56,
-   56,   57,   59,   59,   54,    2,    2,    2,    2,    2,
-    2,
+    0,    0,    0,    0,   12,   12,   15,   15,   16,   16,
+   16,   16,   16,   21,   21,    1,    1,   17,   22,   22,
+   20,   18,   18,   18,   18,   23,   25,   24,   24,   24,
+   26,   26,   26,   28,   19,   27,   27,   31,   31,   29,
+   29,   29,   30,   30,   32,   32,   32,   33,   13,   13,
+   14,   14,   14,   14,   34,   34,   34,   34,   34,   39,
+   39,   35,   35,    6,    6,    6,   38,   38,   38,   38,
+    7,    7,    7,    7,    7,    8,    8,    8,    8,    8,
+    9,   40,    9,   10,   10,   10,   10,   10,   10,   10,
+    2,    2,   41,    3,    3,   44,   43,   43,   45,   45,
+   45,   45,   42,   47,   47,   48,   49,   11,   50,   11,
+   46,   46,    5,    5,    5,    5,    5,    5,    5,    5,
+    5,   36,   36,   36,   36,   51,   53,   53,   55,   52,
+   52,   37,   58,   58,   59,   56,   56,   56,   56,   56,
+   56,   56,   57,   60,   60,   54,    4,    4,    4,    4,
+    4,    4,
 };
 static const YYINT yylen[] = {                            2,
     4,    3,    4,    3,    1,    0,    2,    1,    2,    2,
@@ -376,9 +609,9 @@ static const YYINT yylen[] = {                            2,
     1,    1,    1,    3,    1,    2,    0,    1,    0,    4,
     1,    1,    1,    1,    2,    2,    2,    2,    1,    2,
     2,    3,    3,    5,    5,    4,    3,    1,    1,    1,
-    2,    3,    1,    1,    8,    4,    7,    5,    3,    3,
-    4,    1,    1,    1,    3,    1,    1,    1,    1,    1,
-    1,
+    2,    3,    1,    1,    2,    8,    3,    7,    5,    3,
+    2,    4,    1,    1,    1,    3,    1,    1,    1,    1,
+    1,    1,
 };
 static const YYINT yydefred[] = {                         0,
     0,    0,   16,   17,    0,    0,    0,    0,    0,    8,
@@ -387,128 +620,128 @@ static const YYINT yydefred[] = {                         0,
     0,    7,    9,   10,   11,   12,   13,    0,    0,    0,
    30,    0,    0,    0,    0,    0,    0,   27,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,   55,
-   56,   57,   58,   59,    0,    0,    0,    4,    0,   31,
-    0,    0,   29,    0,    0,    1,   19,   36,    0,    0,
-    0,   54,    0,    0,    0,  113,  114,  111,  112,    0,
-    0,    0,    0,   90,    0,    0,   80,   81,   87,   88,
-  107,  107,  119,    0,   70,    0,    0,    0,  133,    0,
-  134,    0,    0,    0,    0,    0,   50,    0,   52,  130,
-    0,    0,    0,   49,   32,   28,    0,   23,   40,    0,
-    0,    0,    0,   65,    0,   93,    0,    0,    0,    0,
-    0,  115,  116,  120,  117,  118,  121,  148,  149,  150,
-  151,    0,    0,  146,  147,    0,    0,    0,    0,    0,
-  105,    0,    0,    0,    0,   69,    0,   61,    0,    0,
-    0,    0,  139,    0,    0,    0,   53,   51,  131,  123,
-  129,  128,  122,    0,  143,  144,  132,  142,   22,   39,
-   42,    0,    0,    0,    0,    0,   44,    0,    0,    0,
-   66,   82,    0,    0,    0,  126,    0,   73,    0,   74,
-    0,    0,   78,   76,   79,   77,    0,  107,    0,    0,
-  106,    0,    0,   68,   67,   60,  141,    0,  136,    0,
-    0,   41,    0,    0,   45,   46,   35,   43,   47,    0,
-   25,    0,   96,   86,   89,  125,    0,   91,  104,    0,
-   94,  124,    0,  138,    0,  127,   38,   24,    0,    0,
-  101,    0,  102,    0,    0,    0,   83,   98,    0,   97,
-    0,    0,  137,   99,  100,  135,
+   56,   57,   58,   59,    0,    0,    0,    0,    4,    0,
+   31,    0,    0,   29,    0,    0,    1,   19,   36,    0,
+    0,    0,   54,    0,    0,    0,  113,  114,  111,  112,
+    0,    0,    0,    0,   87,   88,   90,    0,    0,   80,
+   81,  107,  107,  119,    0,   70,    0,    0,    0,  133,
+  135,  134,    0,    0,    0,    0,    0,   50,    0,   52,
+  130,    0,    0,    0,    0,   49,   32,   28,    0,   23,
+   40,    0,    0,    0,    0,   65,    0,   93,    0,    0,
+    0,    0,    0,  115,  116,  120,  117,  118,  121,  149,
+  150,  151,  152,    0,    0,  147,  148,    0,    0,    0,
+    0,    0,  105,    0,    0,    0,    0,   69,    0,   61,
+    0,    0,    0,  140,    0,    0,    0,   53,   51,  131,
+  123,  129,  128,  122,    0,  144,  145,  132,  143,  137,
+   22,   39,   42,    0,    0,    0,    0,    0,   44,    0,
+    0,    0,   66,   82,    0,    0,    0,  126,    0,   73,
+    0,   74,    0,    0,   78,   76,   79,   77,    0,  107,
+    0,    0,  106,    0,    0,   68,   67,   60,  142,    0,
+    0,    0,   41,    0,    0,   45,   46,   35,   43,   47,
+    0,   25,    0,   96,   86,   89,  125,    0,   91,  104,
+    0,   94,  124,    0,  139,    0,  127,   38,   24,    0,
+    0,  101,    0,  102,    0,    0,    0,   83,   98,    0,
+   97,    0,    0,  138,   99,  100,  136,
 };
 #if defined(YYDESTRUCT_CALL) || defined(YYSTYPE_TOSTRING)
 static const YYINT yystos[] = {                           0,
-  257,  275,  277,  278,  283,  287,  288,  297,  300,  301,
-  302,  303,  304,  305,  306,  308,  310,  257,  297,  307,
-  257,  257,  288,  307,  257,  276,  307,  256,  271,  298,
-  257,  301,   59,   59,   59,   59,   59,  283,  288,  309,
-  311,  309,  271,  298,   44,  313,  307,   40,  256,  257,
-  256,  257,  268,  273,  274,  279,  291,  299,  319,  320,
-  321,  322,  323,  324,  338,  343,  299,   59,  288,  257,
-   44,   41,  311,   41,  299,   59,  257,  257,  312,   40,
-   40,   59,   46,   91,  257,  258,  259,  266,  267,  284,
-   40,   43,   45,  290,  292,  293,  294,  295,  326,  327,
-  328,  331,  333,  341,  256,   40,   40,  257,  261,   40,
-   61,  341,  345,  261,   61,  256,  272,  319,   59,  298,
-  319,  339,  282,  272,  257,  311,  297,  298,  271,  285,
-  314,  309,   41,  257,  292,   40,   61,   46,   91,   40,
-  341,  258,  259,  333,  258,  259,  333,  262,  263,  264,
-  265,   43,   45,   60,   62,  289,   42,   47,  329,  334,
-  335,  336,  329,   41,  260,   41,  292,   41,  292,   61,
-  345,  341,   41,  290,  292,  292,   59,   59,   59,  256,
-  269,  270,  340,  342,  298,  319,  344,  346,  298,  257,
-  271,  316,  285,  302,  303,  315,  317,  318,   41,  297,
-   93,   40,  257,  292,  292,   41,  339,  256,  293,  256,
-  293,  292,  256,  294,  256,  294,   41,   44,  257,  292,
-  296,   41,  339,   41,   41,   41,  280,  290,   41,  280,
-  339,  271,   44,  316,   59,   59,  272,  317,   59,  297,
-  298,  325,   40,   93,   41,  340,   91,  330,  335,   61,
-  330,  340,  280,  290,  290,  270,  257,  298,  292,  256,
-  258,  332,  333,  337,  290,  281,   41,   93,   44,   93,
-  292,  281,  290,  258,  333,  290,
+  257,  275,  277,  278,  283,  287,  288,  299,  302,  303,
+  304,  305,  306,  307,  308,  310,  312,  257,  299,  309,
+  257,  257,  288,  309,  257,  276,  309,  256,  271,  300,
+  257,  303,   59,   59,   59,   59,   59,  283,  288,  311,
+  313,  311,  271,  300,   44,  315,  309,   40,  256,  257,
+  256,  257,  268,  273,  274,  279,  293,  301,  321,  322,
+  323,  324,  325,  326,  338,  343,  346,  301,   59,  288,
+  257,   44,   41,  313,   41,  301,   59,  257,  257,  314,
+   40,   40,   59,   46,   91,  257,  258,  259,  266,  267,
+  284,   40,   43,   45,  289,  290,  292,  294,  295,  296,
+  297,  328,  331,  333,  341,  256,   40,   40,  257,  261,
+   40,   61,  341,  345,  261,   61,  256,  272,  321,   59,
+  300,  321,  339,  282,  341,  272,  257,  313,  299,  300,
+  271,  285,  316,  311,   41,  257,  294,   40,   61,   46,
+   91,   40,  341,  258,  259,  333,  258,  259,  333,  262,
+  263,  264,  265,   43,   45,   60,   62,  291,   42,   47,
+  329,  334,  335,  336,  329,   41,  260,   41,  294,   41,
+  294,   61,  345,   41,  292,  294,  294,   59,   59,   59,
+  256,  269,  270,  340,  342,  300,  321,  344,  347,   41,
+  300,  257,  271,  318,  285,  304,  305,  317,  319,  320,
+   41,  299,   93,   40,  257,  294,  294,   41,  339,  256,
+  295,  256,  295,  294,  256,  296,  256,  296,   41,   44,
+  257,  294,  298,   41,  339,   41,   41,   41,  280,  292,
+  280,  339,  271,   44,  318,   59,   59,  272,  319,   59,
+  299,  300,  327,   40,   93,   41,  340,   91,  330,  335,
+   61,  330,  340,  280,  292,  292,  270,  257,  300,  294,
+  256,  258,  332,  333,  337,  292,  281,   41,   93,   44,
+   93,  294,  281,  292,  258,  333,  292,
 };
 #endif /* YYDESTRUCT_CALL || YYSTYPE_TOSTRING */
 static const YYINT yydgoto[] = {                          6,
-    7,  156,   94,   57,   95,   96,   97,   98,  221,    8,
-  120,   58,    9,   10,   11,   12,   13,   14,   15,   20,
-   16,   40,   17,   41,   79,   46,  131,  196,  192,  197,
-  198,  121,   60,   61,   62,   63,   64,  242,   99,  100,
-  101,  159,  248,  102,  262,  103,  160,  161,  162,  264,
-   65,  122,  183,  104,  184,   66,  187,  113,  188,
+    7,   95,   96,  158,   97,   57,   98,   99,  100,  101,
+  223,    8,  121,   58,    9,   10,   11,   12,   13,   14,
+   15,   20,   16,   40,   17,   41,   80,   46,  133,  198,
+  194,  199,  200,  122,   60,   61,   62,   63,   64,  243,
+  102,  161,  249,  103,  263,  104,  162,  163,  164,  265,
+   65,  123,  184,  105,  185,   66,  188,  114,   67,  189,
 };
-static const YYINT yysindex[] = {                       -99,
-  178, -238,    0,    0, -239,    0, -242, -224,  307,    0,
-  -19,   12,   62,   66,  110,   -2,   -2, -196, -164,   94,
-    0,    0, -196,   94,  103,   58,   94,  339,  339,  116,
- -196,    0,    0,    0,    0,    0,    0,  142,  -49,  -31,
-    0,  -24,  339,  128,  -43,  -37,   94,    0,  157,  163,
-  202,   26,  -34,    1,  229,  -40,  -60,  -63,  214,    0,
-    0,    0,    0,    0,  335,   11,  238,    0,   27,    0,
-   -2,  307,    0, -224,  238,    0,    0,    0, -171,   -2,
-  241,    0,   41,   33,    2,    0,    0,    0,    0,  265,
-   33,   85,  193,    0,  431,   84,    0,    0,    0,    0,
-    0,    0,    0,  275,    0,  -29,  -18,    6,    0,   33,
-    0,  278,  283,   33,   33,  264,    0,  268,    0,    0,
-  270,  -70,  335,    0,    0,    0, -224,    0,    0, -152,
- -234,  -15,  307,    0,   10,    0,  313,  107,   33,   33,
-  165,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,  159,  191,    0,    0,   33,  213,  242,  317,  328,
-    0,  123,  334,  335,  336,    0,  445,    0,  473,  313,
-   79,  342,    0,  118,  170,  170,    0,    0,    0,    0,
-    0,    0,    0,  335,    0,    0,    0,    0,    0,    0,
-    0,  -36,  144,  347,  350,  281,    0,  368,  307, -224,
-    0,    0,  355,   25,  529,    0,  154,    0,   84,    0,
-   84,  170,    0,    0,    0,    0,  343,    0,  101,  170,
-    0,  343,  154,    0,    0,    0,    0,  266,    0,  283,
-  167,    0,  185,  401,    0,    0,    0,    0,    0, -224,
-    0,   33,    0,    0,    0,    0,  174,    0,    0,  313,
-    0,    0,  283,    0,  184,    0,    0,    0,  536,  375,
-    0,  -20,    0,   33,  192,  283,    0,    0,  138,    0,
-  170,  283,    0,    0,    0,    0,
+static const YYINT yysindex[] = {                       -97,
+  -78, -239,    0,    0, -152,    0, -238, -221,  -67,    0,
+  -23,   44,   60,   64,   82,   51,   51, -204, -183,   17,
+    0,    0, -204,   17,   25,  -62,   17,  167,  167,   88,
+ -204,    0,    0,    0,    0,    0,    0,  -63, -161,  -31,
+    0,  -24,  167,  103,  -99,  -86,   17,    0,  163,  203,
+  186,   26,  -34,    1,  235,  -40,  -60,  307,  225,    0,
+    0,    0,    0,    0,  321,   11,   33,  345,    0,   48,
+    0,   51,  -67,    0, -221,  345,    0,    0,    0, -241,
+   51,  257,    0,   62,   33,   -6,    0,    0,    0,    0,
+  283,   33,   85,  248,    0,    0,    0,  431,  227,    0,
+    0,    0,    0,    0,  285,    0,  -29,  -18,    6,    0,
+    0,    0,  294,  332,   33,   33,  281,    0,  299,    0,
+    0,  305, -114,  321,  312,    0,    0,    0, -221,    0,
+    0, -112,  -65,  -15,  -67,    0,    2,    0,  348,  115,
+   33,   33,  165,    0,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,  159,  191,    0,    0,   33,  213,  242,
+  357,  355,    0,  123,  363,  321,  364,    0,  562,    0,
+  571,  348,   79,    0,  126,  132,  132,    0,    0,    0,
+    0,    0,    0,    0,  321,    0,    0,    0,    0,    0,
+    0,    0,    0,  -36,  152,  360,  361,  183,    0,  368,
+  -67, -221,    0,    0,  390,   23,  604,    0,   -9,    0,
+  227,    0,  227,  132,    0,    0,    0,    0,  343,    0,
+    3,  132,    0,  343,   -9,    0,    0,    0,    0,  266,
+  332,  172,    0,  188,  407,    0,    0,    0,    0,    0,
+ -221,    0,   33,    0,    0,    0,    0,  198,    0,    0,
+  348,    0,    0,  332,    0,  171,    0,    0,    0,  609,
+  366,    0,  -42,    0,   33,  182,  332,    0,    0,  -74,
+    0,  132,  332,    0,    0,    0,    0,
 };
-static const YYINT yyrindex[] = {                      -114,
- -114,    0,    0,    0,    0,    0,    0,    0, -111,    0,
-    0,    0,    0,    0,    0,    0,    0,  136,    0,  418,
-    0,    0,    0,  423,  136,    0,  426,    0,    0,    0,
+static const YYINT yyrindex[] = {                      -165,
+ -165,    0,    0,    0,    0,    0,    0,    0, -164,    0,
+    0,    0,    0,    0,    0,    0,    0,   94,    0,  394,
+    0,    0,    0,  414,   94,    0,  418,    0,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,  -13,    0,
-    0,    0,    0,  487,    0,  -89,  437,    0,    0,    0,
+    0,    0,    0,  482,    0, -102,  428,    0,    0,    0,
     0,  -54,    0,    0,    0,    0,    0,    0,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0, -114,    0,    0,  502,    0,    0,    0,    0,    0,
-   57,    0,    0,    0,   15,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,  105,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,  509,    0,    0,
+    0,    0, -165,    0,    0,  494,    0,    0,    0,    0,
+    0,  118,    0,    0,    0,   15,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,  105,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,  443,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,  214,    0,    0,    0,    0,    0,
+    0,    0,    0,    0, -165,    0,    0,    0,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0, -114,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,  464,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,  277,
-    0,  233,    0,    0,  454,  460,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0, -114,    0,
-    0,    0,   39,    0,    0,    0,    0,    0,  129,    0,
-  369,  210,    0,    0,    0,    0,   68,    0,  611,  115,
-    0,   92,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,  472,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,  263,
+    0,  454,    0,    0,    0,    0,    0,    0,    0,    0,
+    0,  277,    0,    0,    0,  445,  452,    0,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-  201,    0,    0,    0,    0,    0,
+ -165,    0,    0,    0,   39,    0,    0,    0,    0,    0,
+  129,    0,  369,  210,    0,    0,    0,    0,   68,    0,
+  524,   99,    0,   92,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,  457,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+  263,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    0,  232,    0,    0,    0,    0,    0,
 };
 #if YYBTYACC
 static const YYINT yycindex[] = {                         0,
@@ -539,177 +772,165 @@ static const YYINT yycindex[] = {                         0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,
 };
 #endif
 static const YYINT yygindex[] = {                         0,
-   49,    0,  333,    0,  461,  311,  370,    0,    0,   44,
-  380,  231,    0,  514, -101,  -94,    0,    0,    0,  148,
-    0,    5,    0,  -38,    0,    0,    0,    0,  341,  344,
-    0,   21,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,  435,  316,    0,    0,  -57,    0,  321,    0,    0,
-    0,   -1, -117,   13,    0,    0,    0,  440,    0,
+  534,    0,    0,    0, -110,    0,  446,  127,  155,    0,
+    0,   41,  308,  153,    0,  493, -111, -109,    0,    0,
+    0,   95,    0,   -2,    0,   -3,    0,    0,    0,    0,
+  322,  320,    0,  484,    0,    0,    0,    0,    0,    0,
+    0,  416,  304,    0,    0,  -61,    0,  303,    0,    0,
+    0,  -95, -155,   37,    0,    0,    0,  425,    0,    0,
 };
-#define YYTABLESIZE 774
-static const YYINT yytable[] = {                        110,
-  115,   73,   92,   73,   93,   91,   64,  233,   92,   72,
-   93,  166,   71,   92,   25,   93,   74,   22,   21,   71,
-  111,   42,  168,  269,   92,  199,   93,   33,   71,  194,
-   33,   28,  126,   26,  144,  147,  195,    3,    4,   33,
-  106,  136,    3,    4,   19,  136,   29,  138,   59,   59,
-  193,  138,  152,   23,  153,   84,   84,   84,   84,   84,
-   22,   84,  137,   59,   39,   39,  170,  152,  112,  153,
-   34,   83,  270,   84,   84,   92,   84,   93,  118,   85,
-   85,   85,   85,   85,  132,   85,   69,  118,   39,  246,
-   39,   28,  139,   73,  194,  118,  139,   85,   85,  129,
-   85,  195,  201,  141,  190,  252,   43,   84,   92,   92,
-   92,   92,   92,  130,   92,  127,   84,  244,  191,   39,
-   35,   92,  172,   93,   36,  157,   92,   92,   39,   92,
-  158,   85,   95,   95,   95,   95,   95,   45,   95,  207,
-  136,    6,   48,  186,    5,   75,  138,   75,   75,   75,
-   95,   95,   24,   95,   27,  108,    6,    1,  108,    5,
-   92,  250,  223,   75,   75,   92,   75,   93,   37,   71,
-   47,   71,   71,   71,   68,    2,  200,    3,    4,   20,
-   39,   37,  231,    5,   95,  180,   76,   71,   71,  263,
-   71,  139,  116,   52,   20,   37,   80,   75,  181,  182,
-  114,   92,   81,   93,   53,  206,   64,   70,  117,   54,
-   55,  275,  152,   77,  153,   56,  108,   86,   87,   78,
-  109,   71,   85,   86,   87,   88,   89,   85,   86,   87,
-  165,   88,   89,   92,  232,   93,   88,   89,   85,   86,
-   87,  110,  240,   90,  110,    3,    4,   88,   89,   90,
-  145,   38,    3,    4,   90,   92,  105,   93,   38,   67,
-   82,    3,    4,   33,   33,   90,  109,   38,  107,   33,
-   84,   84,  119,   75,    3,    4,   84,   84,   84,   84,
-   38,  133,   84,  125,   92,   84,   93,   84,   84,   85,
-   86,   87,  123,   84,   85,   85,   84,  134,   88,   89,
-   85,   85,   85,   85,  140,  109,   85,  109,   92,   85,
-   93,   85,   85,   49,   50,  164,   90,   85,  173,  134,
-   85,  134,  177,   92,   92,   92,  178,   93,  179,   92,
-   92,   92,   92,   26,   26,   92,   86,   87,   92,   26,
-   92,   92,  142,  143,   88,   89,   92,   95,   95,   92,
-   88,   89,  202,   95,   95,   95,   95,  217,  227,   95,
-   75,   75,   95,  203,   95,   95,   75,   75,   75,   75,
-   95,  218,   75,   95,  222,   75,  224,   75,   75,  219,
-   86,   87,  229,   75,   71,   71,   75,   30,   88,   89,
-   71,   71,   71,   71,  243,  274,   71,  230,   44,   71,
-  190,   71,   71,   88,   89,  235,   90,   71,  236,   72,
-   71,   72,   72,   72,  208,   85,   86,   87,    3,    4,
-   28,   52,  181,  182,   88,   89,  239,   72,   72,  260,
-   72,  261,   53,  247,   18,   29,  256,   54,   55,   88,
-   89,  257,   90,   56,  233,  174,  210,   85,   86,   87,
-  145,  146,    2,  128,    3,    4,   88,   89,   88,   89,
-    5,   72,  209,  211,  266,  145,  145,  268,  213,   85,
-   86,   87,  272,  152,   90,  153,   21,  145,   88,   89,
-  145,   15,  145,  145,   18,  225,    2,  152,  145,  153,
-  154,  145,  155,  116,   52,   14,   90,  215,   85,   86,
-   87,    3,  185,  228,  103,   53,  189,   88,   89,  124,
-   54,   55,   62,  226,  140,  152,   56,  153,   63,  109,
-  109,  109,   32,   86,   87,   90,  214,  216,  109,  109,
-   48,   88,   89,  234,  134,  134,  163,  251,  249,  238,
-   86,   87,  134,  134,  135,  253,  109,  171,   88,   89,
-   84,   84,  237,   84,    0,   84,  134,    3,    4,    0,
-  254,    0,  255,   31,    0,  193,  167,  169,   84,  245,
-   84,  152,    0,  153,  175,  176,  267,    0,  152,  241,
-  153,    2,    0,    3,    4,  265,    0,    0,    0,    5,
-   28,   52,    0,    0,   51,   52,    0,    0,  273,  204,
-  205,    0,   53,    0,  276,   29,   53,   54,   55,    0,
-    0,   54,   55,   56,    0,    0,  212,   56,    0,  258,
-    0,    0,  220,    0,   72,   72,    0,    0,    0,    0,
+#define YYTABLESIZE 711
+static const YYINT yytable[] = {                        111,
+  116,  270,   93,  175,   94,   92,   64,  234,   93,   73,
+   94,  168,   72,   93,   42,   94,   75,   21,   25,   72,
+  112,  196,  170,  197,   93,  201,   94,   33,   72,  131,
+   33,  146,  149,  138,   28,   33,   74,   26,   74,  140,
+  107,   19,  138,  132,  154,  138,  155,  209,  140,   29,
+  271,  140,   22,  247,  139,   84,   84,   84,   84,   84,
+   45,   84,  230,  251,   48,  154,  172,  155,  128,  253,
+  225,   84,   28,   84,   84,   93,   84,   94,  134,   85,
+   85,   85,   85,   85,  141,   85,  196,   43,  197,  232,
+    6,    5,  113,  141,  203,   71,  141,   85,   85,   24,
+   85,   27,   34,  125,   22,    6,    5,   84,   92,   92,
+   92,   92,   92,  129,   92,  245,   85,   47,   35,  255,
+  256,   93,   36,   94,    3,    4,   92,   92,  143,   92,
+   74,   85,   95,   95,   95,   95,   95,   20,   95,  108,
+   37,  181,  108,  266,  192,   75,   69,   75,   75,   75,
+   95,   95,   20,   95,  182,  183,  274,   78,  193,    1,
+   92,   77,  277,   75,   75,   93,   75,   94,   37,   71,
+   79,   71,   71,   71,  154,  202,  155,    2,   18,    3,
+    4,   68,   37,  275,   95,    5,  264,   71,   71,   31,
+   71,   89,   90,   49,   50,   76,    2,   75,    3,    4,
+  115,   93,   81,   94,    5,  208,   64,    2,  276,    3,
+    4,    3,    4,    3,    4,    5,  109,   87,   88,  195,
+  110,   71,   86,   87,   88,   89,   90,   86,   87,   88,
+  167,   89,   90,   93,  233,   94,   89,   90,   86,   87,
+   88,  241,   82,   91,   83,    3,    4,   89,   90,   91,
+  146,   38,    3,    4,   91,   93,  106,   94,   38,  182,
+  183,    3,    4,   33,   33,   91,  110,   38,  159,   33,
+   84,   84,  110,  160,  108,  110,   84,   84,   84,   84,
+  211,  213,   84,  120,   93,   84,   94,   84,   84,   86,
+   87,   88,  124,   84,   85,   85,   84,  135,   89,   90,
+   85,   85,   85,   85,  127,  109,   85,  109,   93,   85,
+   94,   85,   85,  216,  218,   30,   91,   85,  136,  134,
+   85,  134,  142,   92,   92,  166,   44,    3,    4,   92,
+   92,   92,   92,   38,  174,   92,   87,   88,   92,  178,
+   92,   92,  144,  145,   89,   90,   92,   95,   95,   92,
+   89,   90,  190,   95,   95,   95,   95,  179,  229,   95,
+   75,   75,   95,  180,   95,   95,   75,   75,   75,   75,
+   95,  205,   75,   95,   93,   75,   94,   75,   75,  221,
+   87,   88,  130,   75,   71,   71,   75,  204,   89,   90,
+   71,   71,   71,   71,   26,   26,   71,  219,  220,   71,
+   26,   71,   71,  224,  226,  231,   91,   71,  192,   72,
+   71,   72,   72,   72,  210,   86,   87,   88,  236,  237,
+   28,   52,   51,   52,   89,   90,  240,   72,   72,  244,
+   72,  186,   53,  248,   53,   29,  191,   54,   55,   54,
+   55,  257,   91,   56,  258,   56,  212,   86,   87,   88,
+  234,  267,   21,  261,  238,  262,   89,   90,  269,    3,
+    4,   72,  273,   89,   90,  146,  146,  195,  215,   86,
+   87,   88,   15,  154,   91,  155,   18,  146,   89,   90,
+  146,    2,  146,  146,   84,   84,   14,   84,  146,   84,
+  156,  146,  157,    3,  103,  141,   91,  217,   86,   87,
+   88,   32,   84,   62,   84,  147,  148,   89,   90,  242,
+   63,   59,   59,   89,   90,   48,  235,  239,  165,  109,
+  109,  109,  250,   87,   88,   91,   59,  252,  109,  109,
+  137,   89,   90,  173,  134,  134,    0,    0,   23,    0,
+    0,  119,  134,  134,    0,  254,  109,    0,  259,   39,
+   39,  119,  169,  171,    0,    0,  134,    0,    0,  119,
+  176,  177,  117,   52,   84,   84,   84,   84,   84,    0,
+   84,   70,    0,   39,   53,   39,   28,   52,  118,   54,
+   55,    0,    0,    0,    0,   56,  206,  207,   53,   87,
+   88,   29,    0,   54,   55,    0,    0,   89,   90,   56,
+  117,   52,  227,  214,  154,   39,  155,  187,    0,  222,
+    0,  228,   53,  154,   39,  155,  126,   54,   55,    0,
+    0,    0,    0,   56,   72,   72,    0,    0,    0,    0,
    72,   72,   72,   72,    0,    0,   72,    0,    0,   72,
-    0,   72,   72,    0,    0,    0,    0,   72,    0,    0,
-   72,   84,   84,   84,   84,   84,    0,   84,    0,    0,
+    0,   72,   72,    0,  246,    0,  154,   72,  155,  268,
+   72,  154,    0,  155,    0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,   39,    0,    0,
     0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,  148,  149,  150,  151,    0,    0,    0,    0,
-    0,    0,  259,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,  271,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
-   84,   84,   84,   84,
+    0,    0,    0,    0,    0,    0,    0,    0,  260,    0,
+    0,    0,  150,  151,  152,  153,    0,    0,    0,    0,
+    0,    0,    0,    0,   84,   84,   84,   84,    0,    0,
+  272,
 };
 static const YYINT yycheck[] = {                         40,
-   61,   40,   43,   42,   45,   40,   61,   44,   43,   41,
-   45,   41,   44,   43,  257,   45,   41,  257,  257,   44,
-   61,   17,   41,   44,   43,   41,   45,   41,   44,  131,
-   44,  256,   71,  276,   92,   93,  131,  277,  278,   59,
-   40,   40,  277,  278,    1,   40,  271,   46,   28,   29,
-  285,   46,   43,    5,   45,   41,   42,   43,   44,   45,
-  257,   47,   61,   43,   16,   17,   61,   43,   56,   45,
-   59,   46,   93,   59,   60,   43,   62,   45,   58,   41,
-   42,   43,   44,   45,   80,   47,   38,   67,   40,  207,
-   42,  256,   91,  132,  196,   75,   91,   59,   60,  271,
-   62,  196,   93,   91,  257,  223,  271,   93,   41,   42,
-   43,   44,   45,  285,   47,   72,   91,   93,  271,   71,
-   59,   43,  110,   45,   59,   42,   59,   60,   80,   62,
-   47,   93,   41,   42,   43,   44,   45,   44,   47,  141,
-   40,  256,   40,  123,  256,   41,   46,   43,   44,   45,
-   59,   60,    5,   62,    7,   41,  271,  257,   44,  271,
-   93,   61,  164,   59,   60,   43,   62,   45,   59,   41,
-   23,   43,   44,   45,   59,  275,  133,  277,  278,   44,
-  132,  271,  184,  283,   93,  256,   59,   59,   60,  247,
-   62,   91,  256,  257,   59,  285,   40,   93,  269,  270,
-  261,   43,   40,   45,  268,   41,  261,  257,  272,  273,
-  274,  269,   43,  257,   45,  279,  257,  258,  259,  257,
+   61,   44,   43,  114,   45,   40,   61,   44,   43,   41,
+   45,   41,   44,   43,   17,   45,   41,  257,  257,   44,
+   61,  133,   41,  133,   43,   41,   45,   41,   44,  271,
+   44,   93,   94,   40,  256,   59,   40,  276,   42,   46,
+   40,    1,   40,  285,   43,   40,   45,  143,   46,  271,
+   93,   46,  257,  209,   61,   41,   42,   43,   44,   45,
+   44,   47,  173,   61,   40,   43,   61,   45,   72,  225,
+  166,   46,  256,   59,   60,   43,   62,   45,   81,   41,
+   42,   43,   44,   45,   91,   47,  198,  271,  198,  185,
+  256,  256,   56,   91,   93,  257,   91,   59,   60,    5,
+   62,    7,   59,   67,  257,  271,  271,   93,   41,   42,
+   43,   44,   45,   73,   47,   93,   91,   23,   59,  230,
+  231,   43,   59,   45,  277,  278,   59,   60,   92,   62,
+  134,   93,   41,   42,   43,   44,   45,   44,   47,   41,
+   59,  256,   44,  254,  257,   41,   59,   43,   44,   45,
+   59,   60,   59,   62,  269,  270,  267,  257,  271,  257,
+   93,   59,  273,   59,   60,   43,   62,   45,  271,   41,
+  257,   43,   44,   45,   43,  135,   45,  275,  257,  277,
+  278,   29,  285,  258,   93,  283,  248,   59,   60,  257,
+   62,  266,  267,  256,  257,   43,  275,   93,  277,  278,
+  261,   43,   40,   45,  283,   41,  261,  275,  270,  277,
+  278,  277,  278,  277,  278,  283,  257,  258,  259,  285,
   261,   93,  257,  258,  259,  266,  267,  257,  258,  259,
   260,  266,  267,   43,  271,   45,  266,  267,  257,  258,
-  259,   41,  199,  284,   44,  277,  278,  266,  267,  284,
-   41,  283,  277,  278,  284,   43,  256,   45,  283,   29,
-   59,  277,  278,  277,  278,  284,  261,  283,   40,  283,
-  256,  257,   59,   43,  277,  278,  262,  263,  264,  265,
-  283,   41,  268,  257,   43,  271,   45,  273,  274,  257,
-  258,  259,  282,  279,  256,  257,  282,  257,  266,  267,
-  262,  263,  264,  265,   40,   43,  268,   45,   43,  271,
-   45,  273,  274,  256,  257,   41,  284,  279,   41,   43,
-  282,   45,   59,  256,  257,   43,   59,   45,   59,  262,
-  263,  264,  265,  277,  278,  268,  258,  259,  271,  283,
+  259,  201,   40,  284,   59,  277,  278,  266,  267,  284,
+   41,  283,  277,  278,  284,   43,  256,   45,  283,  269,
+  270,  277,  278,  277,  278,  284,  261,  283,   42,  283,
+  256,  257,   41,   47,   40,   44,  262,  263,  264,  265,
+  154,  155,  268,   59,   43,  271,   45,  273,  274,  257,
+  258,  259,  282,  279,  256,  257,  282,   41,  266,  267,
+  262,  263,  264,  265,  257,   43,  268,   45,   43,  271,
+   45,  273,  274,  159,  160,    8,  284,  279,  257,   43,
+  282,   45,   40,  256,  257,   41,   19,  277,  278,  262,
+  263,  264,  265,  283,   41,  268,  258,  259,  271,   59,
   273,  274,  258,  259,  266,  267,  279,  256,  257,  282,
-  266,  267,   40,  262,  263,  264,  265,   41,  280,  268,
-  256,  257,  271,  257,  273,  274,  262,  263,  264,  265,
-  279,   44,  268,  282,   41,  271,   41,  273,  274,  257,
-  258,  259,   41,  279,  256,  257,  282,    8,  266,  267,
-  262,  263,  264,  265,   40,  258,  268,  280,   19,  271,
-  257,  273,  274,  266,  267,   59,  284,  279,   59,   41,
-  282,   43,   44,   45,  256,  257,  258,  259,  277,  278,
-  256,  257,  269,  270,  266,  267,   59,   59,   60,  256,
-   62,  258,  268,   91,  257,  271,  270,  273,  274,  266,
-  267,  257,  284,  279,   44,  113,  256,  257,  258,  259,
-  258,  259,  275,   74,  277,  278,  266,  267,  266,  267,
-  283,   93,  152,  153,  281,  256,  257,   93,  256,  257,
-  258,  259,  281,   43,  284,   45,   59,  268,  266,  267,
-  271,   59,  273,  274,   59,   41,    0,   43,  279,   45,
-   60,  282,   62,  256,  257,   59,  284,  256,  257,  258,
-  259,    0,  123,  171,   41,  268,  127,  266,  267,  272,
-  273,  274,   59,   41,  282,   43,  279,   45,   59,  257,
-  258,  259,    9,  258,  259,  284,  157,  158,  266,  267,
-   59,  266,  267,  193,  258,  259,  102,  222,  218,  196,
-  258,  259,  266,  267,   84,  280,  284,  108,  266,  267,
-   42,   43,  272,   45,   -1,   47,  280,  277,  278,   -1,
-  228,   -1,  230,  257,   -1,  285,  106,  107,   60,   41,
-   62,   43,   -1,   45,  114,  115,   41,   -1,   43,  200,
-   45,  275,   -1,  277,  278,  253,   -1,   -1,   -1,  283,
-  256,  257,   -1,   -1,  256,  257,   -1,   -1,  266,  139,
-  140,   -1,  268,   -1,  272,  271,  268,  273,  274,   -1,
-   -1,  273,  274,  279,   -1,   -1,  156,  279,   -1,  240,
-   -1,   -1,  162,   -1,  256,  257,   -1,   -1,   -1,   -1,
+  266,  267,   41,  262,  263,  264,  265,   59,  280,  268,
+  256,  257,  271,   59,  273,  274,  262,  263,  264,  265,
+  279,  257,  268,  282,   43,  271,   45,  273,  274,  257,
+  258,  259,   75,  279,  256,  257,  282,   40,  266,  267,
+  262,  263,  264,  265,  277,  278,  268,   41,   44,  271,
+  283,  273,  274,   41,   41,  280,  284,  279,  257,   41,
+  282,   43,   44,   45,  256,  257,  258,  259,   59,   59,
+  256,  257,  256,  257,  266,  267,   59,   59,   60,   40,
+   62,  124,  268,   91,  268,  271,  129,  273,  274,  273,
+  274,  270,  284,  279,  257,  279,  256,  257,  258,  259,
+   44,  281,   59,  256,  272,  258,  266,  267,   93,  277,
+  278,   93,  281,  266,  267,  256,  257,  285,  256,  257,
+  258,  259,   59,   43,  284,   45,   59,  268,  266,  267,
+  271,    0,  273,  274,   42,   43,   59,   45,  279,   47,
+   60,  282,   62,    0,   41,  282,  284,  256,  257,  258,
+  259,    9,   60,   59,   62,  258,  259,  266,  267,  202,
+   59,   28,   29,  266,  267,   59,  195,  198,  103,  257,
+  258,  259,  220,  258,  259,  284,   43,  224,  266,  267,
+   85,  266,  267,  109,  258,  259,   -1,   -1,    5,   -1,
+   -1,   58,  266,  267,   -1,  280,  284,   -1,  241,   16,
+   17,   68,  107,  108,   -1,   -1,  280,   -1,   -1,   76,
+  115,  116,  256,  257,   41,   42,   43,   44,   45,   -1,
+   47,   38,   -1,   40,  268,   42,  256,  257,  272,  273,
+  274,   -1,   -1,   -1,   -1,  279,  141,  142,  268,  258,
+  259,  271,   -1,  273,  274,   -1,   -1,  266,  267,  279,
+  256,  257,   41,  158,   43,   72,   45,  124,   -1,  164,
+   -1,   41,  268,   43,   81,   45,  272,  273,  274,   -1,
+   -1,   -1,   -1,  279,  256,  257,   -1,   -1,   -1,   -1,
   262,  263,  264,  265,   -1,   -1,  268,   -1,   -1,  271,
-   -1,  273,  274,   -1,   -1,   -1,   -1,  279,   -1,   -1,
-  282,   41,   42,   43,   44,   45,   -1,   47,   -1,   -1,
+   -1,  273,  274,   -1,   41,   -1,   43,  279,   45,   41,
+  282,   43,   -1,   45,   -1,   -1,   -1,   -1,   -1,   -1,
+   -1,   -1,   -1,   -1,   -1,   -1,   -1,  134,   -1,   -1,
    -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
+   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,  243,   -1,
    -1,   -1,  262,  263,  264,  265,   -1,   -1,   -1,   -1,
-   -1,   -1,  242,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,  264,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-  262,  263,  264,  265,
+   -1,   -1,   -1,   -1,  262,  263,  264,  265,   -1,   -1,
+  265,
 };
 #if YYBTYACC
 static const YYINT yyctable[] = {                        -1,
@@ -784,13 +1005,6 @@ static const YYINT yyctable[] = {                        -1,
    -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
    -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
    -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
-   -1,   -1,   -1,
 };
 #endif
 #define YYFINAL 6
@@ -798,7 +1012,7 @@ static const YYINT yyctable[] = {                        -1,
 #define YYDEBUG 0
 #endif
 #define YYMAXTOKEN 285
-#define YYUNDFTOKEN 347
+#define YYUNDFTOKEN 348
 #define YYTRANSLATE(a) ((a) > YYMAXTOKEN ? YYUNDFTOKEN : (a))
 #if YYDEBUG
 static const char *const yyname[] = {
@@ -814,21 +1028,21 @@ static const char *const yyname[] = {
 "LE","EQ","NE","OUT_OF_RANGE","ERROR_LEXICO","IF","ELSE","END_IF","BEGIN","END",
 "POUT","RET","CLASS","FUNCTION","INTEGER","SINGLEF","FROM","TO","BY","REPEAT",
 "COMPTIME","TOSF","EXTENDS","$accept","programa","tipo_dato",
-"operador_relacional","constante_con_signo","destino_asignacion",
-"expresion_aritmetica","termino","operando","operando_base","parametro_real",
-"bloque_declarativo","bloque_ejecutable","lista_ejecutables",
-"lista_declaraciones","declaracion","declaracion_variable",
-"declaracion_funcion","declaracion_clase","declaracion_objeto",
-"declaracion_comptime","lista_variables","encabezado_funcion",
-"lista_parametros","encabezado_funcion_sin_kw","parametro","codigo_clase","$$1",
-"encabezado_clase","miembros_clase","lista_clase","miembro","sentencia_extends",
-"sentencia","asignacion","if_sentencia","iteracion","impresion",
-"sentencia_retorno","$$2","llamada_con_orden","llamada_metodo_con_orden",
-"llamada_encabezado","parametros_reales","orden_evaluacion",
-"llamada_metodo_encabezado","lista_enteros","constante_invalida",
-"lista_parametros_reales","parametro_real_item","iniciar_parametro","$$3",
-"if_encabezado","bloque_if","fin_if","condicion","else_encabezado",
-"encabezado_iteracion","cuerpo_iteracion","asignador_from","bloque_o_sentencia",
+"llamada_con_orden","llamada_metodo_con_orden","operador_relacional",
+"constante_con_signo","destino_asignacion","expresion_aritmetica","termino",
+"operando","operando_base","parametro_real","bloque_declarativo",
+"bloque_ejecutable","lista_ejecutables","lista_declaraciones","declaracion",
+"declaracion_variable","declaracion_funcion","declaracion_clase",
+"declaracion_objeto","declaracion_comptime","lista_variables",
+"encabezado_funcion","lista_parametros","encabezado_funcion_sin_kw","parametro",
+"codigo_clase","$$1","encabezado_clase","miembros_clase","lista_clase",
+"miembro","sentencia_extends","sentencia","asignacion","if_sentencia",
+"iteracion","impresion","sentencia_retorno","$$2","llamada_encabezado",
+"parametros_reales","orden_evaluacion","llamada_metodo_encabezado",
+"lista_enteros","constante_invalida","lista_parametros_reales",
+"parametro_real_item","iniciar_parametro","$$3","if_encabezado","bloque_if",
+"fin_if","condicion","else_encabezado","encabezado_iteracion",
+"cuerpo_iteracion","asignador_from","from_cond_inicio","bloque_o_sentencia",
 "illegal-symbol",
 };
 static const char *const yyrule[] = {
@@ -967,12 +1181,13 @@ static const char *const yyrule[] = {
 "iteracion : encabezado_iteracion REPEAT cuerpo_iteracion",
 "asignador_from : ASSIGN",
 "asignador_from : '='",
+"from_cond_inicio : FROM '('",
 "encabezado_iteracion : FROM ID asignador_from constante_con_signo TO constante_con_signo BY constante_con_signo",
-"encabezado_iteracion : FROM '(' condicion ')'",
+"encabezado_iteracion : from_cond_inicio condicion ')'",
 "encabezado_iteracion : FROM asignador_from constante_con_signo TO constante_con_signo BY constante_con_signo",
 "encabezado_iteracion : FROM ID asignador_from constante_con_signo constante_con_signo",
 "encabezado_iteracion : FROM condicion ')'",
-"encabezado_iteracion : FROM '(' condicion",
+"encabezado_iteracion : from_cond_inicio condicion",
 "encabezado_iteracion : FROM ID asignador_from TO",
 "cuerpo_iteracion : bloque_o_sentencia",
 "bloque_o_sentencia : bloque_ejecutable",
@@ -1115,7 +1330,32 @@ static YYINT  *yylexp = 0;
 
 static YYINT  *yylexemes = 0;
 #endif /* YYBTYACC */
-#line 1484 "src/gramatica.y"
+#line 1859 "src/gramatica.y"
+
+static void emitir_valor_comptime_o_simbolo(Simbolo *s, int linea) {
+    if (s != NULL && s->uso == USO_VARIABLE_COMPTIME && s->valor_comptime_valido) {
+        char buf_cte[64];
+        if (s->tipo == TIPO_SINGLEF) {
+            snprintf(buf_cte, sizeof(buf_cte), "%g", s->valor_float);
+            Simbolo *c_sym = insertar_simbolo(obtener_tabla_simbolos(), buf_cte, CTE_FLOAT);
+            if (c_sym) {
+                c_sym->tipo = TIPO_SINGLEF;
+                c_sym->uso = USO_CONSTANTE;
+            }
+            polaca_emitir_simbolo(c_sym ? c_sym : s, linea);
+        } else {
+            snprintf(buf_cte, sizeof(buf_cte), "%ld$i", s->valor_int);
+            Simbolo *c_sym = insertar_simbolo(obtener_tabla_simbolos(), buf_cte, CTE);
+            if (c_sym) {
+                c_sym->tipo = TIPO_INTEGER;
+                c_sym->uso = USO_CONSTANTE;
+            }
+            polaca_emitir_simbolo(c_sym ? c_sym : s, linea);
+        }
+    } else {
+        polaca_emitir_simbolo(s, linea);
+    }
+}
 
 void yyerror(const char *s) {
     if (strncmp(s, "syntax error", 12) == 0) {
@@ -1132,7 +1372,7 @@ void yyerror(const char *s) {
     const char *mensaje = (strncmp(s, "Error: ", 7) == 0) ? s + 7 : s;
     registrar_error(ETAPA_SINTACTICO, yylineno, "%s", mensaje);
 }
-#line 1136 "y.tab.c"
+#line 1376 "y.tab.c"
 
 /* For use in generated program */
 #define yydepth (int)(yystack.s_mark - yystack.s_base)
@@ -1803,28 +2043,28 @@ yyreduce:
     switch (yyn)
     {
 case 1:
-#line 269 "src/gramatica.y"
+#line 502 "src/gramatica.y"
 	{
     }
-#line 1810 "y.tab.c"
+#line 2050 "y.tab.c"
 break;
 case 2:
-#line 272 "src/gramatica.y"
+#line 505 "src/gramatica.y"
 	{ yyerror("Error: Falta el delimitador ; al final del bloque ejecutable."); yyerrok; }
-#line 1815 "y.tab.c"
+#line 2055 "y.tab.c"
 break;
 case 3:
-#line 274 "src/gramatica.y"
+#line 507 "src/gramatica.y"
 	{ yyerror("Error: Falta el delimitador END al final del bloque ejecutable."); yyerrok; }
-#line 1820 "y.tab.c"
+#line 2060 "y.tab.c"
 break;
 case 4:
-#line 276 "src/gramatica.y"
+#line 509 "src/gramatica.y"
 	{ yyerror("Error: Falta el nombre del programa al inicio."); yyerrok; }
-#line 1825 "y.tab.c"
+#line 2065 "y.tab.c"
 break;
 case 14:
-#line 299 "src/gramatica.y"
+#line 532 "src/gramatica.y"
 	{
         for (int i = 0; i < cant_vars_declaradas; i++) {
             declarar_identificador(
@@ -1838,25 +2078,25 @@ case 14:
         }
         cant_vars_declaradas = 0;
     }
-#line 1842 "y.tab.c"
+#line 2082 "y.tab.c"
 break;
 case 15:
-#line 313 "src/gramatica.y"
+#line 546 "src/gramatica.y"
 	{ yyerror("Error: Falta el tipo de dato en la declaración COMPTIME."); yyerrok; }
-#line 1847 "y.tab.c"
+#line 2087 "y.tab.c"
 break;
 case 16:
-#line 317 "src/gramatica.y"
+#line 550 "src/gramatica.y"
 	{ yyval.tipo_dato = TIPO_INTEGER; }
-#line 1852 "y.tab.c"
+#line 2092 "y.tab.c"
 break;
 case 17:
-#line 318 "src/gramatica.y"
+#line 551 "src/gramatica.y"
 	{ yyval.tipo_dato = TIPO_SINGLEF; }
-#line 1857 "y.tab.c"
+#line 2097 "y.tab.c"
 break;
 case 18:
-#line 323 "src/gramatica.y"
+#line 556 "src/gramatica.y"
 	{
         for (int i = 0; i < cant_vars_declaradas; i++) {
             declarar_identificador(
@@ -1867,7 +2107,7 @@ case 18:
                 USO_VARIABLE,
                 yylineno
             );
-            if (clase_actual_declaracion != NULL) {
+            if (clase_actual_declaracion != NULL && tope_fn_decl == fn_depth_en_clase) {
                 AtributoClase *at = calloc(1, sizeof(AtributoClase));
                 at->nombre = strdup(lista_vars_declaradas[i]->lexema);
                 at->tipo = yystack.l_mark[-1].tipo_dato;
@@ -1884,30 +2124,39 @@ case 18:
         }
         cant_vars_declaradas = 0;
     }
-#line 1888 "y.tab.c"
+#line 2128 "y.tab.c"
 break;
 case 19:
-#line 354 "src/gramatica.y"
+#line 587 "src/gramatica.y"
 	{
         if (cant_vars_declaradas < 64) {
             lista_vars_declaradas[cant_vars_declaradas++] = yystack.l_mark[0].simbolo;
         }
     }
-#line 1897 "y.tab.c"
+#line 2137 "y.tab.c"
 break;
 case 20:
-#line 360 "src/gramatica.y"
+#line 593 "src/gramatica.y"
 	{
         cant_vars_declaradas = 0;
         if (cant_vars_declaradas < 64) {
             lista_vars_declaradas[cant_vars_declaradas++] = yystack.l_mark[0].simbolo;
         }
     }
-#line 1907 "y.tab.c"
+#line 2147 "y.tab.c"
 break;
 case 21:
-#line 370 "src/gramatica.y"
+#line 603 "src/gramatica.y"
 	{
+        Simbolo *cls = yystack.l_mark[-1].simbolo ? buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-1].simbolo->lexema) : NULL;
+        if (!cls || cls->uso != USO_CLASE) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                yylineno,
+                "La clase '%s' no está declarada o no es una clase válida.",
+                yystack.l_mark[-1].simbolo ? yystack.l_mark[-1].simbolo->lexema : "?"
+            );
+        }
         for (int i = 0; i < cant_vars_declaradas; i++) {
             Simbolo *obj = declarar_identificador(
                 obtener_tabla_simbolos(),
@@ -1917,44 +2166,68 @@ case 21:
                 USO_OBJETO,
                 yylineno
             );
-            if (obj && yystack.l_mark[-1].simbolo) {
+            if (obj && cls && cls->uso == USO_CLASE) {
+                obj->tipo_clase = strdup(cls->lexema);
+            } else if (obj && yystack.l_mark[-1].simbolo) {
                 obj->tipo_clase = strdup(yystack.l_mark[-1].simbolo->lexema);
             }
         }
         cant_vars_declaradas = 0;
     }
-#line 1927 "y.tab.c"
+#line 2178 "y.tab.c"
 break;
 case 22:
-#line 390 "src/gramatica.y"
+#line 634 "src/gramatica.y"
 	{
-        if (tope_fn_decl > 0) tope_fn_decl--;
+        if (tope_fn_decl > 0) {
+            tope_fn_decl--;
+            if (!pila_fn_tiene_ret[tope_fn_decl] && pila_fn_decl[tope_fn_decl] != NULL) {
+                Simbolo *fn_cerrada = pila_fn_decl[tope_fn_decl];
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    yylineno,
+                    "La función '%s' debe contener al menos una sentencia RET.",
+                    fn_cerrada->nombre_original ? fn_cerrada->nombre_original : fn_cerrada->lexema
+                );
+            }
+        }
         polaca_desapilar_actual();
         salir_ambito();
     }
-#line 1936 "y.tab.c"
+#line 2198 "y.tab.c"
 break;
 case 23:
-#line 396 "src/gramatica.y"
+#line 651 "src/gramatica.y"
 	{
-        if (tope_fn_decl > 0) tope_fn_decl--;
+        if (tope_fn_decl > 0) {
+            tope_fn_decl--;
+            if (!pila_fn_tiene_ret[tope_fn_decl] && pila_fn_decl[tope_fn_decl] != NULL) {
+                Simbolo *fn_cerrada = pila_fn_decl[tope_fn_decl];
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    yylineno,
+                    "La función '%s' debe contener al menos una sentencia RET.",
+                    fn_cerrada->nombre_original ? fn_cerrada->nombre_original : fn_cerrada->lexema
+                );
+            }
+        }
         polaca_desapilar_actual();
         salir_ambito();
     }
-#line 1945 "y.tab.c"
+#line 2218 "y.tab.c"
 break;
 case 24:
-#line 402 "src/gramatica.y"
+#line 668 "src/gramatica.y"
 	{ yyerror("Error: Falta el nombre (identificador) de la función."); yyerrok; }
-#line 1950 "y.tab.c"
+#line 2223 "y.tab.c"
 break;
 case 25:
-#line 404 "src/gramatica.y"
+#line 670 "src/gramatica.y"
 	{ yyerror("Error: Faltan los parametros de la función."); yyerrok; }
-#line 1955 "y.tab.c"
+#line 2228 "y.tab.c"
 break;
 case 26:
-#line 409 "src/gramatica.y"
+#line 675 "src/gramatica.y"
 	{
         Simbolo *fn = declarar_identificador(
             obtener_tabla_simbolos(),
@@ -1964,19 +2237,22 @@ case 26:
             USO_FUNCION,
             yylineno
         );
-        if (fn && tope_fn_decl < 32) {
-            pila_fn_decl[tope_fn_decl++] = fn;
+        if (fn) {
+            fn->tipo_retorno = yystack.l_mark[-3].tipo_dato;
+        }
+        if (tope_fn_decl < 32) {
+            pila_fn_decl[tope_fn_decl] = fn;
+            pila_fn_tiene_ret[tope_fn_decl] = false;
+            tope_fn_decl++;
         }
         entrar_ambito(yystack.l_mark[-1].simbolo->lexema);
-        char *mangled = construir_mangled_name(yystack.l_mark[-1].simbolo->lexema, obtener_ambito_actual());
-        Polaca *pf = crear_polaca(mangled);
-        free(mangled);
+        Polaca *pf = crear_polaca(fn ? fn->lexema : yystack.l_mark[-1].simbolo->lexema);
         polaca_apilar_actual(pf);
     }
-#line 1977 "y.tab.c"
+#line 2253 "y.tab.c"
 break;
 case 27:
-#line 431 "src/gramatica.y"
+#line 700 "src/gramatica.y"
 	{
         Simbolo *fn = declarar_identificador(
             obtener_tabla_simbolos(),
@@ -1986,24 +2262,27 @@ case 27:
             USO_FUNCION,
             yylineno
         );
-        if (fn && tope_fn_decl < 32) {
-            pila_fn_decl[tope_fn_decl++] = fn;
+        if (fn) {
+            fn->tipo_retorno = yystack.l_mark[-2].tipo_dato;
+        }
+        if (tope_fn_decl < 32) {
+            pila_fn_decl[tope_fn_decl] = fn;
+            pila_fn_tiene_ret[tope_fn_decl] = false;
+            tope_fn_decl++;
         }
         entrar_ambito(yystack.l_mark[-1].simbolo->lexema);
-        char *mangled = construir_mangled_name(yystack.l_mark[-1].simbolo->lexema, obtener_ambito_actual());
-        Polaca *pf = crear_polaca(mangled);
-        free(mangled);
+        Polaca *pf = crear_polaca(fn ? fn->lexema : yystack.l_mark[-1].simbolo->lexema);
         polaca_apilar_actual(pf);
     }
-#line 1999 "y.tab.c"
+#line 2278 "y.tab.c"
 break;
 case 29:
-#line 454 "src/gramatica.y"
+#line 726 "src/gramatica.y"
 	{ yyerror("Error: Falta de ',' en declaración de parámetros."); yyerrok; }
-#line 2004 "y.tab.c"
+#line 2283 "y.tab.c"
 break;
 case 31:
-#line 460 "src/gramatica.y"
+#line 732 "src/gramatica.y"
 	{
         declarar_identificador(
             obtener_tabla_simbolos(),
@@ -2029,22 +2308,19 @@ case 31:
             fn->cant_parametros++;
         }
     }
-#line 2033 "y.tab.c"
+#line 2312 "y.tab.c"
 break;
 case 32:
-#line 486 "src/gramatica.y"
+#line 758 "src/gramatica.y"
 	{
-        Simbolo *p_sym = declarar_identificador(
+        declarar_identificador(
             obtener_tabla_simbolos(),
             yystack.l_mark[0].simbolo->lexema,
             ID,
             yystack.l_mark[-1].tipo_dato,
-            USO_VARIABLE_COMPTIME,
+            USO_PARAMETRO,
             yylineno
         );
-        if (p_sym != NULL) {
-            p_sym->valor_comptime_valido = true;
-        }
         if (tope_fn_decl > 0 && pila_fn_decl[tope_fn_decl - 1] != NULL) {
             Simbolo *fn = pila_fn_decl[tope_fn_decl - 1];
             ParametroFormal *pf = calloc(1, sizeof(ParametroFormal));
@@ -2062,15 +2338,15 @@ case 32:
             fn->cant_parametros++;
         }
     }
-#line 2066 "y.tab.c"
+#line 2342 "y.tab.c"
 break;
 case 33:
-#line 516 "src/gramatica.y"
+#line 785 "src/gramatica.y"
 	{ yyerror("Error: Falta el nombre del parámetro formal en la función."); yyerrok; }
-#line 2071 "y.tab.c"
+#line 2347 "y.tab.c"
 break;
 case 34:
-#line 520 "src/gramatica.y"
+#line 789 "src/gramatica.y"
 	{
         Simbolo *cls = declarar_identificador(
             obtener_tabla_simbolos(),
@@ -2081,12 +2357,13 @@ case 34:
             yylineno
         );
         clase_actual_declaracion = cls;
+        fn_depth_en_clase = tope_fn_decl;
         entrar_ambito(yystack.l_mark[0].simbolo->lexema);
     }
-#line 2087 "y.tab.c"
+#line 2364 "y.tab.c"
 break;
 case 35:
-#line 532 "src/gramatica.y"
+#line 802 "src/gramatica.y"
 	{
         if (clase_actual_declaracion && clase_actual_declaracion->codigo_clase) {
             TablaSimbolos *ts = obtener_tabla_simbolos();
@@ -2094,7 +2371,7 @@ case 35:
                 for (Simbolo *curr = ts->entradas[i]; curr != NULL; curr = curr->siguiente) {
                     if (curr->uso == USO_CLASE && curr != clase_actual_declaracion && curr->codigo_clase != NULL) {
                         if (strcmp(curr->codigo_clase, clase_actual_declaracion->codigo_clase) == 0) {
-                            if (!clases_tienen_misma_estructura(curr, clase_actual_declaracion)) {
+                            if (!clases_tienen_misma_estructura(ts, curr, clase_actual_declaracion)) {
                                 registrar_error(
                                     ETAPA_SEMANTICO,
                                     yylineno,
@@ -2112,237 +2389,248 @@ case 35:
         clase_actual_declaracion = NULL;
         salir_ambito();
     }
-#line 2116 "y.tab.c"
+#line 2393 "y.tab.c"
 break;
 case 36:
-#line 561 "src/gramatica.y"
+#line 831 "src/gramatica.y"
 	{
         if (clase_actual_declaracion != NULL) {
             clase_actual_declaracion->codigo_clase = strdup(yystack.l_mark[0].simbolo->lexema);
         }
     }
-#line 2125 "y.tab.c"
+#line 2402 "y.tab.c"
 break;
 case 37:
-#line 566 "src/gramatica.y"
+#line 836 "src/gramatica.y"
 	{ yyerror("Error: Ausencia del código en la declaración de la clase."); yyerrok; }
-#line 2130 "y.tab.c"
+#line 2407 "y.tab.c"
 break;
 case 38:
-#line 571 "src/gramatica.y"
+#line 841 "src/gramatica.y"
 	{
         if (cant_padres_declarados < 16) {
             lista_padres_declarados[cant_padres_declarados++] = strdup(yystack.l_mark[0].simbolo->lexema);
         }
     }
-#line 2139 "y.tab.c"
+#line 2416 "y.tab.c"
 break;
 case 39:
-#line 577 "src/gramatica.y"
+#line 847 "src/gramatica.y"
 	{
         cant_padres_declarados = 0;
         if (cant_padres_declarados < 16) {
             lista_padres_declarados[cant_padres_declarados++] = strdup(yystack.l_mark[0].simbolo->lexema);
         }
     }
-#line 2149 "y.tab.c"
+#line 2426 "y.tab.c"
 break;
 case 40:
-#line 587 "src/gramatica.y"
+#line 857 "src/gramatica.y"
 	{
         cant_padres_declarados = 0;
     }
-#line 2156 "y.tab.c"
+#line 2433 "y.tab.c"
 break;
 case 41:
-#line 591 "src/gramatica.y"
+#line 861 "src/gramatica.y"
 	{
-        if (clase_actual_declaracion != NULL && cant_padres_declarados > 0) {
-            clase_actual_declaracion->clases_padre = malloc(cant_padres_declarados * sizeof(char *));
-            clase_actual_declaracion->cant_padres = cant_padres_declarados;
-            for (int p = 0; p < cant_padres_declarados; p++) {
-                clase_actual_declaracion->clases_padre[p] = lista_padres_declarados[p];
-                Simbolo *padre = buscar_identificador_semantico(obtener_tabla_simbolos(), lista_padres_declarados[p]);
-                if (!padre || padre->uso != USO_CLASE) {
-                    registrar_error(ETAPA_SEMANTICO, yylineno, "La clase base '%s' no está declarada o no es una clase válida.", lista_padres_declarados[p]);
-                }
-            }
-        }
-        cant_padres_declarados = 0;
+        registrar_padres_clase(clase_actual_declaracion, yylineno);
     }
-#line 2174 "y.tab.c"
+#line 2440 "y.tab.c"
 break;
 case 42:
-#line 606 "src/gramatica.y"
+#line 865 "src/gramatica.y"
 	{ yyerror("Error: Ausencia de nombre o lista de clases después de extends."); yyerrok; }
-#line 2179 "y.tab.c"
+#line 2445 "y.tab.c"
 break;
 case 48:
-#line 622 "src/gramatica.y"
+#line 881 "src/gramatica.y"
 	{
-        if (clase_actual_declaracion != NULL && cant_padres_declarados > 0) {
-            clase_actual_declaracion->clases_padre = malloc(cant_padres_declarados * sizeof(char *));
-            clase_actual_declaracion->cant_padres = cant_padres_declarados;
-            for (int p = 0; p < cant_padres_declarados; p++) {
-                clase_actual_declaracion->clases_padre[p] = lista_padres_declarados[p];
-                Simbolo *padre = buscar_identificador_semantico(obtener_tabla_simbolos(), lista_padres_declarados[p]);
-                if (!padre || padre->uso != USO_CLASE) {
-                    registrar_error(ETAPA_SEMANTICO, yylineno, "La clase base '%s' no está declarada o no es una clase válida.", lista_padres_declarados[p]);
-                }
-            }
-        }
-        cant_padres_declarados = 0;
+        registrar_padres_clase(clase_actual_declaracion, yylineno);
     }
-#line 2197 "y.tab.c"
+#line 2452 "y.tab.c"
 break;
 case 50:
-#line 641 "src/gramatica.y"
+#line 889 "src/gramatica.y"
 	{ yyerror("Error: Falta de delimitador de sentencias ejecutables BEGIN."); yyerrok; }
-#line 2202 "y.tab.c"
+#line 2457 "y.tab.c"
 break;
 case 53:
-#line 648 "src/gramatica.y"
+#line 896 "src/gramatica.y"
 	{ yyerror("Error: Sentencia mal formada. Se omitió hasta el ';'."); yyerrok; }
-#line 2207 "y.tab.c"
+#line 2462 "y.tab.c"
 break;
 case 54:
-#line 650 "src/gramatica.y"
+#line 898 "src/gramatica.y"
 	{ yyerror("Error: Sentencia mal formada. Se omitió hasta el ';'."); yyerrok; }
-#line 2212 "y.tab.c"
+#line 2467 "y.tab.c"
 break;
 case 60:
-#line 663 "src/gramatica.y"
+#line 911 "src/gramatica.y"
 	{
+        if (tope_fn_decl == 0) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "La sentencia RET solo puede utilizarse dentro de una función.");
+        } else {
+            pila_fn_tiene_ret[tope_fn_decl - 1] = true;
+            Simbolo *fn = pila_fn_decl[tope_fn_decl - 1];
+            TipoDato esperado = fn ? ((fn->tipo_retorno != TIPO_NO_ASIGNADO) ? fn->tipo_retorno : fn->tipo) : TIPO_NO_ASIGNADO;
+            if (esperado != TIPO_NO_ASIGNADO && yystack.l_mark[-1].info_expr.tipo != TIPO_NO_ASIGNADO && esperado != yystack.l_mark[-1].info_expr.tipo) {
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    yylineno,
+                    "Incompatibilidad de tipos en RET: la función '%s' espera '%s' pero se retornó '%s'.",
+                    fn->nombre_original ? fn->nombre_original : fn->lexema,
+                    tipo_dato_a_string(esperado),
+                    tipo_dato_a_string(yystack.l_mark[-1].info_expr.tipo)
+                );
+            }
+        }
         polaca_emitir_operador("RET", yylineno);
     }
-#line 2219 "y.tab.c"
+#line 2491 "y.tab.c"
 break;
 case 61:
-#line 667 "src/gramatica.y"
+#line 932 "src/gramatica.y"
 	{
+        if (tope_fn_decl == 0) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "La sentencia RET solo puede utilizarse dentro de una función.");
+        } else {
+            pila_fn_tiene_ret[tope_fn_decl - 1] = true;
+            Simbolo *fn = pila_fn_decl[tope_fn_decl - 1];
+            TipoDato esperado = fn ? ((fn->tipo_retorno != TIPO_NO_ASIGNADO) ? fn->tipo_retorno : fn->tipo) : TIPO_NO_ASIGNADO;
+            if (esperado != TIPO_VOID && esperado != TIPO_NO_ASIGNADO) {
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    yylineno,
+                    "La función '%s' debe retornar un valor de tipo '%s'.",
+                    fn->nombre_original ? fn->nombre_original : fn->lexema,
+                    tipo_dato_a_string(esperado)
+                );
+            }
+        }
         polaca_emitir_operador("RET", yylineno);
     }
-#line 2226 "y.tab.c"
+#line 2514 "y.tab.c"
 break;
 case 62:
-#line 674 "src/gramatica.y"
+#line 955 "src/gramatica.y"
 	{
         Simbolo *dest = yystack.l_mark[-2].simbolo;
         if (dest != NULL) {
-            validar_compatibilidad_asignacion(dest, yystack.l_mark[0].info_expr.tipo, yystack.l_mark[0].info_expr.es_comptime, yystack.l_mark[0].info_expr.val_int, yystack.l_mark[0].info_expr.val_float, yylineno);
-
-            if (dest->uso == USO_OBJETO) {
-                Simbolo *orig = yystack.l_mark[0].info_expr.simbolo_ref;
-                if (orig != NULL && orig->uso == USO_OBJETO) {
-                    if (dest->tipo_clase && orig->tipo_clase) {
-                        if (strcmp(dest->tipo_clase, orig->tipo_clase) != 0) {
-                            Simbolo *cls_dest = buscar_identificador_semantico(obtener_tabla_simbolos(), dest->tipo_clase);
-                            Simbolo *cls_orig = buscar_identificador_semantico(obtener_tabla_simbolos(), orig->tipo_clase);
-                            if (!cls_dest || !cls_orig || !cls_dest->codigo_clase || !cls_orig->codigo_clase ||
-                                strcmp(cls_dest->codigo_clase, cls_orig->codigo_clase) != 0) {
-                                registrar_error(
-                                    ETAPA_SEMANTICO,
-                                    yylineno,
-                                    "Asignación no permitida: el objeto '%s' (clase '%s') y el objeto '%s' (clase '%s') no poseen el mismo código de clase.",
-                                    dest->nombre_original ? dest->nombre_original : dest->lexema,
-                                    dest->tipo_clase,
-                                    orig->nombre_original ? orig->nombre_original : orig->lexema,
-                                    orig->tipo_clase
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            validar_asignacion_completa(dest, yystack.l_mark[0].info_expr, yylineno);
         }
         polaca_emitir_operador(":=", yylineno);
     }
-#line 2261 "y.tab.c"
+#line 2525 "y.tab.c"
 break;
 case 63:
-#line 706 "src/gramatica.y"
+#line 963 "src/gramatica.y"
 	{ yyerror("Error: Uso del símbolo '=' donde debe usarse ':='."); yyerrok; }
-#line 2266 "y.tab.c"
+#line 2530 "y.tab.c"
 break;
 case 64:
-#line 711 "src/gramatica.y"
+#line 968 "src/gramatica.y"
 	{
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[0].simbolo->lexema);
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", yystack.l_mark[0].simbolo->lexema);
             s = yystack.l_mark[0].simbolo;
+        } else if (s->uso == USO_FUNCION || s->uso == USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede asignar a '%s' porque no es una variable u objeto.", yystack.l_mark[0].simbolo->lexema);
         }
         polaca_emitir_simbolo(s, yylineno);
         yyval.simbolo = s;
     }
-#line 2279 "y.tab.c"
+#line 2545 "y.tab.c"
 break;
 case 65:
-#line 721 "src/gramatica.y"
+#line 980 "src/gramatica.y"
 	{
+        registrar_error(
+            ETAPA_SEMANTICO,
+            yylineno,
+            "El acceso a atributos por nombre ('%s.%s') no está permitido (Tema 29); utilice acceso posicional '%s[indice]'.",
+            yystack.l_mark[-2].simbolo->lexema,
+            yystack.l_mark[0].simbolo->lexema,
+            yystack.l_mark[-2].simbolo->lexema
+        );
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-2].simbolo->lexema);
         if (s == NULL) {
-            registrar_error(ETAPA_SEMANTICO, yylineno, "Objeto '%s' no declarado o fuera de alcance.", yystack.l_mark[-2].simbolo->lexema);
             s = yystack.l_mark[-2].simbolo;
         }
-        polaca_emitir_simbolo(s, yylineno);
-        polaca_emitir_operador(yystack.l_mark[0].simbolo->lexema, yylineno);
-        polaca_emitir_operador(".", yylineno);
-
-        Simbolo *res_sym = s;
-        if (s && s->uso == USO_OBJETO && s->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), s->tipo_clase);
-            if (cls) {
-                ResultadoBusquedaMiembro res_m;
-                if (resolver_miembro_herencia(obtener_tabla_simbolos(), cls, yystack.l_mark[0].simbolo->lexema, yylineno, &res_m)) {
-                    res_sym = calloc(1, sizeof(Simbolo));
-                    *res_sym = *s;
-                    res_sym->tipo = res_m.tipo;
-                }
-            }
-        }
-        yyval.simbolo = res_sym;
+        yyval.simbolo = s;
     }
-#line 2307 "y.tab.c"
+#line 2564 "y.tab.c"
 break;
 case 66:
-#line 746 "src/gramatica.y"
+#line 996 "src/gramatica.y"
 	{
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-3].simbolo->lexema);
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", yystack.l_mark[-3].simbolo->lexema);
             s = yystack.l_mark[-3].simbolo;
+        } else if (s->uso != USO_OBJETO) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "El identificador '%s' no es un objeto válido para acceso posicional.", yystack.l_mark[-3].simbolo->lexema);
         }
         polaca_emitir_simbolo(s, yylineno);
         polaca_emitir_operador("[]", yylineno);
 
         Simbolo *res_sym = s;
         if (s && s->uso == USO_OBJETO && s->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), s->tipo_clase);
+            Simbolo *cls = buscar_clase_por_tipo(obtener_tabla_simbolos(), s->tipo_clase);
             if (cls) {
                 if (yystack.l_mark[-1].info_expr.tipo != TIPO_INTEGER && yystack.l_mark[-1].info_expr.tipo != TIPO_NO_ASIGNADO) {
                     registrar_error(ETAPA_SEMANTICO, yylineno, "El índice de acceso posicional del objeto '%s' debe ser INTEGER.", yystack.l_mark[-3].simbolo->lexema);
-                } else if (yystack.l_mark[-1].info_expr.es_comptime) {
-                    long idx = yystack.l_mark[-1].info_expr.val_int;
-                    if (idx < 0 || idx >= cls->cant_atributos) {
+                } else {
+                    AtributoClase *attrs[64];
+                    int n_attrs = recolectar_atributos_jerarquia(obtener_tabla_simbolos(), cls, attrs, 64);
+                    if (n_attrs == 0) {
                         registrar_error(
                             ETAPA_SEMANTICO,
                             yylineno,
-                            "Índice de atributo %ld fuera de rango [0..%d] en objeto '%s' (clase '%s').",
-                            idx,
-                            cls->cant_atributos > 0 ? cls->cant_atributos - 1 : 0,
-                            s->nombre_original ? s->nombre_original : s->lexema,
-                            s->tipo_clase
+                            "La clase '%s' no posee atributos para acceso posicional.",
+                            cls->nombre_original ? cls->nombre_original : s->tipo_clase
                         );
-                    } else {
-                        AtributoClase *at = cls->atributos;
-                        for (long a = 0; a < idx && at != NULL; a++) {
-                            at = at->siguiente;
-                        }
-                        if (at != NULL) {
+                    } else if (yystack.l_mark[-1].info_expr.es_comptime) {
+                        long idx = yystack.l_mark[-1].info_expr.val_int;
+                        if (idx < 0 || idx >= n_attrs) {
+                            registrar_error(
+                                ETAPA_SEMANTICO,
+                                yylineno,
+                                "Índice de atributo %ld fuera de rango [0..%d] en objeto '%s' (clase '%s').",
+                                idx,
+                                n_attrs - 1,
+                                s->nombre_original ? s->nombre_original : s->lexema,
+                                cls->nombre_original ? cls->nombre_original : s->tipo_clase
+                            );
+                        } else {
                             res_sym = calloc(1, sizeof(Simbolo));
                             *res_sym = *s;
-                            res_sym->tipo = at->tipo;
+                            res_sym->tipo = attrs[idx]->tipo;
+                            res_sym->uso = USO_VARIABLE;
+                        }
+                    } else {
+                        TipoDato tipo_comun = attrs[0]->tipo;
+                        bool homogeneo = true;
+                        for (int a = 1; a < n_attrs; a++) {
+                            if (attrs[a]->tipo != tipo_comun) {
+                                homogeneo = false;
+                                break;
+                            }
+                        }
+                        if (!homogeneo) {
+                            registrar_error(
+                                ETAPA_SEMANTICO,
+                                yylineno,
+                                "Acceso posicional dinámico en objeto '%s' requiere que los atributos de la clase '%s' tengan el mismo tipo (o use un índice constante/COMPTIME).",
+                                s->nombre_original ? s->nombre_original : s->lexema,
+                                cls->nombre_original ? cls->nombre_original : s->tipo_clase
+                            );
+                        } else {
+                            res_sym = calloc(1, sizeof(Simbolo));
+                            *res_sym = *s;
+                            res_sym->tipo = tipo_comun;
+                            res_sym->uso = USO_VARIABLE;
                         }
                     }
                 }
@@ -2350,40 +2638,45 @@ case 66:
         }
         yyval.simbolo = res_sym;
     }
-#line 2354 "y.tab.c"
+#line 2642 "y.tab.c"
 break;
 case 67:
-#line 793 "src/gramatica.y"
+#line 1074 "src/gramatica.y"
 	{
+        if (yystack.l_mark[-1].info_expr.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede imprimir directamente un objeto con POUT.");
+        }
         polaca_emitir_operador("POUT", yylineno);
     }
-#line 2361 "y.tab.c"
+#line 2652 "y.tab.c"
 break;
 case 68:
-#line 797 "src/gramatica.y"
+#line 1081 "src/gramatica.y"
 	{
         polaca_emitir_simbolo(yystack.l_mark[-1].simbolo, yylineno);
         polaca_emitir_operador("POUT", yylineno);
     }
-#line 2369 "y.tab.c"
+#line 2660 "y.tab.c"
 break;
 case 69:
-#line 802 "src/gramatica.y"
+#line 1086 "src/gramatica.y"
 	{ yyerror("Error: Falta argumento en sentencia pout."); yyerrok; }
-#line 2374 "y.tab.c"
+#line 2665 "y.tab.c"
 break;
 case 70:
-#line 804 "src/gramatica.y"
+#line 1088 "src/gramatica.y"
 	{ yyerror("Error: Falta argumento en sentencia pout."); yyerrok; }
-#line 2379 "y.tab.c"
+#line 2670 "y.tab.c"
 break;
 case 71:
-#line 809 "src/gramatica.y"
+#line 1093 "src/gramatica.y"
 	{
         polaca_emitir_operador("+", yylineno);
         yyval.info_expr.simbolo_ref = NULL;
         yyval.info_expr.tipo = (yystack.l_mark[-2].info_expr.tipo == TIPO_SINGLEF || yystack.l_mark[0].info_expr.tipo == TIPO_SINGLEF) ? TIPO_SINGLEF : TIPO_INTEGER;
-        if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
+        if (yystack.l_mark[-2].info_expr.tipo == TIPO_CLASE || yystack.l_mark[0].info_expr.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten operaciones aritméticas sobre objetos.");
+        } else if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -2405,15 +2698,17 @@ case 71:
             yyval.info_expr.es_comptime = false;
         }
     }
-#line 2409 "y.tab.c"
+#line 2702 "y.tab.c"
 break;
 case 72:
-#line 836 "src/gramatica.y"
+#line 1122 "src/gramatica.y"
 	{
         polaca_emitir_operador("-", yylineno);
         yyval.info_expr.simbolo_ref = NULL;
         yyval.info_expr.tipo = (yystack.l_mark[-2].info_expr.tipo == TIPO_SINGLEF || yystack.l_mark[0].info_expr.tipo == TIPO_SINGLEF) ? TIPO_SINGLEF : TIPO_INTEGER;
-        if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
+        if (yystack.l_mark[-2].info_expr.tipo == TIPO_CLASE || yystack.l_mark[0].info_expr.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten operaciones aritméticas sobre objetos.");
+        } else if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -2435,32 +2730,34 @@ case 72:
             yyval.info_expr.es_comptime = false;
         }
     }
-#line 2439 "y.tab.c"
+#line 2734 "y.tab.c"
 break;
 case 73:
-#line 863 "src/gramatica.y"
+#line 1151 "src/gramatica.y"
 	{ yyerror("Error: Falta operando en la expresión después de '+'."); yyerrok; yyval.info_expr.es_comptime = false; }
-#line 2444 "y.tab.c"
+#line 2739 "y.tab.c"
 break;
 case 74:
-#line 865 "src/gramatica.y"
+#line 1153 "src/gramatica.y"
 	{ yyerror("Error: Falta operando en la expresión después de '-'."); yyerrok; yyval.info_expr.es_comptime = false; }
-#line 2449 "y.tab.c"
+#line 2744 "y.tab.c"
 break;
 case 75:
-#line 867 "src/gramatica.y"
+#line 1155 "src/gramatica.y"
 	{
         yyval.info_expr = yystack.l_mark[0].info_expr;
     }
-#line 2456 "y.tab.c"
+#line 2751 "y.tab.c"
 break;
 case 76:
-#line 874 "src/gramatica.y"
+#line 1162 "src/gramatica.y"
 	{
         polaca_emitir_operador("*", yylineno);
         yyval.info_expr.simbolo_ref = NULL;
         yyval.info_expr.tipo = (yystack.l_mark[-2].info_expr.tipo == TIPO_SINGLEF || yystack.l_mark[0].info_expr.tipo == TIPO_SINGLEF) ? TIPO_SINGLEF : TIPO_INTEGER;
-        if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
+        if (yystack.l_mark[-2].info_expr.tipo == TIPO_CLASE || yystack.l_mark[0].info_expr.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten operaciones aritméticas sobre objetos.");
+        } else if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -2482,15 +2779,17 @@ case 76:
             yyval.info_expr.es_comptime = false;
         }
     }
-#line 2486 "y.tab.c"
+#line 2783 "y.tab.c"
 break;
 case 77:
-#line 901 "src/gramatica.y"
+#line 1191 "src/gramatica.y"
 	{
         polaca_emitir_operador("/", yylineno);
         yyval.info_expr.simbolo_ref = NULL;
         yyval.info_expr.tipo = (yystack.l_mark[-2].info_expr.tipo == TIPO_SINGLEF || yystack.l_mark[0].info_expr.tipo == TIPO_SINGLEF) ? TIPO_SINGLEF : TIPO_INTEGER;
-        if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
+        if (yystack.l_mark[-2].info_expr.tipo == TIPO_CLASE || yystack.l_mark[0].info_expr.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten operaciones aritméticas sobre objetos.");
+        } else if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -2517,64 +2816,68 @@ case 77:
             yyval.info_expr.es_comptime = false;
         }
     }
-#line 2521 "y.tab.c"
+#line 2820 "y.tab.c"
 break;
 case 78:
-#line 933 "src/gramatica.y"
+#line 1225 "src/gramatica.y"
 	{ yyerror("Error: Falta operando en la expresión después de '*'."); yyerrok; yyval.info_expr.es_comptime = false; }
-#line 2526 "y.tab.c"
+#line 2825 "y.tab.c"
 break;
 case 79:
-#line 935 "src/gramatica.y"
+#line 1227 "src/gramatica.y"
 	{ yyerror("Error: Falta operando en la expresión después de '/'."); yyerrok; yyval.info_expr.es_comptime = false; }
-#line 2531 "y.tab.c"
+#line 2830 "y.tab.c"
 break;
 case 80:
-#line 937 "src/gramatica.y"
+#line 1229 "src/gramatica.y"
 	{
         yyval.info_expr = yystack.l_mark[0].info_expr;
     }
-#line 2538 "y.tab.c"
+#line 2837 "y.tab.c"
 break;
 case 81:
-#line 944 "src/gramatica.y"
+#line 1236 "src/gramatica.y"
 	{
         yyval.info_expr = yystack.l_mark[0].info_expr;
     }
-#line 2545 "y.tab.c"
+#line 2844 "y.tab.c"
 break;
 case 82:
-#line 947 "src/gramatica.y"
+#line 1239 "src/gramatica.y"
 	{
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-2].simbolo->lexema);
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", yystack.l_mark[-2].simbolo->lexema);
             s = yystack.l_mark[-2].simbolo;
+        } else if (s->uso == USO_FUNCION || s->uso == USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede asignar a '%s' porque no es una variable u objeto.", yystack.l_mark[-2].simbolo->lexema);
         }
         polaca_emitir_simbolo(s, yylineno);
     }
-#line 2557 "y.tab.c"
+#line 2858 "y.tab.c"
 break;
 case 83:
-#line 955 "src/gramatica.y"
+#line 1249 "src/gramatica.y"
 	{
         polaca_emitir_operador(":=", yylineno);
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-5].simbolo->lexema);
-        polaca_emitir_simbolo(s ? s : yystack.l_mark[-5].simbolo, yylineno);
-        validar_compatibilidad_asignacion(s, yystack.l_mark[-1].info_expr.tipo, yystack.l_mark[-1].info_expr.es_comptime, yystack.l_mark[-1].info_expr.val_int, yystack.l_mark[-1].info_expr.val_float, yylineno);
+        validar_asignacion_completa(s, yystack.l_mark[-1].info_expr, yylineno);
+        emitir_valor_comptime_o_simbolo(s ? s : yystack.l_mark[-5].simbolo, yylineno);
         yyval.info_expr.es_comptime = false;
         yyval.info_expr.simbolo_ref = s;
         yyval.info_expr.tipo = s ? s->tipo : yystack.l_mark[-1].info_expr.tipo;
     }
-#line 2570 "y.tab.c"
+#line 2871 "y.tab.c"
 break;
 case 84:
-#line 968 "src/gramatica.y"
+#line 1262 "src/gramatica.y"
 	{
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[0].simbolo->lexema);
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", yystack.l_mark[0].simbolo->lexema);
             s = yystack.l_mark[0].simbolo;
+        } else if (s->uso == USO_FUNCION || s->uso == USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede utilizar '%s' como operando porque no es una variable u objeto.", yystack.l_mark[0].simbolo->lexema);
         }
         yyval.info_expr.simbolo_ref = s;
         yyval.info_expr.tipo = s ? s->tipo : TIPO_NO_ASIGNADO;
@@ -2587,125 +2890,125 @@ case 84:
                 yyval.info_expr.es_comptime = true;
                 yyval.info_expr.val_int = s->valor_int;
                 yyval.info_expr.val_float = s->valor_float;
-                char buf_cte[64];
-                if (s->tipo == TIPO_SINGLEF) {
-                    snprintf(buf_cte, sizeof(buf_cte), "%g", s->valor_float);
-                    Simbolo *c_sym = insertar_simbolo(obtener_tabla_simbolos(), buf_cte, CTE_FLOAT);
-                    if (c_sym) {
-                        c_sym->tipo = TIPO_SINGLEF;
-                        c_sym->uso = USO_CONSTANTE;
-                    }
-                    polaca_emitir_simbolo(c_sym ? c_sym : s, yylineno);
-                } else {
-                    snprintf(buf_cte, sizeof(buf_cte), "%ld$i", s->valor_int);
-                    Simbolo *c_sym = insertar_simbolo(obtener_tabla_simbolos(), buf_cte, CTE);
-                    if (c_sym) {
-                        c_sym->tipo = TIPO_INTEGER;
-                        c_sym->uso = USO_CONSTANTE;
-                    }
-                    polaca_emitir_simbolo(c_sym ? c_sym : s, yylineno);
-                }
+                emitir_valor_comptime_o_simbolo(s, yylineno);
             }
         } else {
             yyval.info_expr.es_comptime = false;
             polaca_emitir_simbolo(s, yylineno);
         }
     }
-#line 2615 "y.tab.c"
+#line 2901 "y.tab.c"
 break;
 case 85:
-#line 1010 "src/gramatica.y"
+#line 1289 "src/gramatica.y"
 	{
-        Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-2].simbolo->lexema);
-        if (s == NULL) {
-            registrar_error(ETAPA_SEMANTICO, yylineno, "Objeto '%s' no declarado o fuera de alcance.", yystack.l_mark[-2].simbolo->lexema);
-            s = yystack.l_mark[-2].simbolo;
-        }
-        polaca_emitir_simbolo(s, yylineno);
-        polaca_emitir_operador(yystack.l_mark[0].simbolo->lexema, yylineno);
-        polaca_emitir_operador(".", yylineno);
+        registrar_error(
+            ETAPA_SEMANTICO,
+            yylineno,
+            "El acceso a atributos por nombre ('%s.%s') no está permitido (Tema 29); utilice acceso posicional '%s[indice]'.",
+            yystack.l_mark[-2].simbolo->lexema,
+            yystack.l_mark[0].simbolo->lexema,
+            yystack.l_mark[-2].simbolo->lexema
+        );
         yyval.info_expr.es_comptime = false;
-        yyval.info_expr.simbolo_ref = s;
+        yyval.info_expr.simbolo_ref = NULL;
         yyval.info_expr.tipo = TIPO_NO_ASIGNADO;
-
-        if (s && s->uso == USO_OBJETO && s->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), s->tipo_clase);
-            if (cls) {
-                ResultadoBusquedaMiembro res_m;
-                if (resolver_miembro_herencia(obtener_tabla_simbolos(), cls, yystack.l_mark[0].simbolo->lexema, yylineno, &res_m)) {
-                    yyval.info_expr.tipo = res_m.tipo;
-                }
-            }
-        }
     }
-#line 2642 "y.tab.c"
+#line 2918 "y.tab.c"
 break;
 case 86:
-#line 1034 "src/gramatica.y"
+#line 1303 "src/gramatica.y"
 	{
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-3].simbolo->lexema);
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", yystack.l_mark[-3].simbolo->lexema);
             s = yystack.l_mark[-3].simbolo;
+        } else if (s->uso != USO_OBJETO) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "El identificador '%s' no es un objeto válido para acceso posicional.", yystack.l_mark[-3].simbolo->lexema);
         }
         polaca_emitir_simbolo(s ? s : yystack.l_mark[-3].simbolo, yylineno);
         polaca_emitir_operador("[]", yylineno);
         yyval.info_expr.es_comptime = false;
         yyval.info_expr.simbolo_ref = s;
-        yyval.info_expr.tipo = s ? s->tipo : TIPO_NO_ASIGNADO;
+        yyval.info_expr.tipo = TIPO_NO_ASIGNADO;
 
         if (s && s->uso == USO_OBJETO && s->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), s->tipo_clase);
+            Simbolo *cls = buscar_clase_por_tipo(obtener_tabla_simbolos(), s->tipo_clase);
             if (cls) {
                 if (yystack.l_mark[-1].info_expr.tipo != TIPO_INTEGER && yystack.l_mark[-1].info_expr.tipo != TIPO_NO_ASIGNADO) {
                     registrar_error(ETAPA_SEMANTICO, yylineno, "El índice de acceso posicional del objeto '%s' debe ser INTEGER.", yystack.l_mark[-3].simbolo->lexema);
-                } else if (yystack.l_mark[-1].info_expr.es_comptime) {
-                    long idx = yystack.l_mark[-1].info_expr.val_int;
-                    if (idx < 0 || idx >= cls->cant_atributos) {
+                } else {
+                    AtributoClase *attrs[64];
+                    int n_attrs = recolectar_atributos_jerarquia(obtener_tabla_simbolos(), cls, attrs, 64);
+                    if (n_attrs == 0) {
                         registrar_error(
                             ETAPA_SEMANTICO,
                             yylineno,
-                            "Índice de atributo %ld fuera de rango [0..%d] en objeto '%s' (clase '%s').",
-                            idx,
-                            cls->cant_atributos > 0 ? cls->cant_atributos - 1 : 0,
-                            s->nombre_original ? s->nombre_original : s->lexema,
-                            s->tipo_clase
+                            "La clase '%s' no posee atributos para acceso posicional.",
+                            cls->nombre_original ? cls->nombre_original : s->tipo_clase
                         );
-                    } else {
-                        AtributoClase *at = cls->atributos;
-                        for (long a = 0; a < idx && at != NULL; a++) {
-                            at = at->siguiente;
+                    } else if (yystack.l_mark[-1].info_expr.es_comptime) {
+                        long idx = yystack.l_mark[-1].info_expr.val_int;
+                        if (idx < 0 || idx >= n_attrs) {
+                            registrar_error(
+                                ETAPA_SEMANTICO,
+                                yylineno,
+                                "Índice de atributo %ld fuera de rango [0..%d] en objeto '%s' (clase '%s').",
+                                idx,
+                                n_attrs - 1,
+                                s->nombre_original ? s->nombre_original : s->lexema,
+                                cls->nombre_original ? cls->nombre_original : s->tipo_clase
+                            );
+                        } else {
+                            yyval.info_expr.tipo = attrs[idx]->tipo;
                         }
-                        if (at != NULL) {
-                            yyval.info_expr.tipo = at->tipo;
+                    } else {
+                        TipoDato tipo_comun = attrs[0]->tipo;
+                        bool homogeneo = true;
+                        for (int a = 1; a < n_attrs; a++) {
+                            if (attrs[a]->tipo != tipo_comun) {
+                                homogeneo = false;
+                                break;
+                            }
+                        }
+                        if (!homogeneo) {
+                            registrar_error(
+                                ETAPA_SEMANTICO,
+                                yylineno,
+                                "Acceso posicional dinámico en objeto '%s' requiere que los atributos de la clase '%s' tengan el mismo tipo (o use un índice constante/COMPTIME).",
+                                s->nombre_original ? s->nombre_original : s->lexema,
+                                cls->nombre_original ? cls->nombre_original : s->tipo_clase
+                            );
+                        } else {
+                            yyval.info_expr.tipo = tipo_comun;
                         }
                     }
                 }
             }
         }
     }
-#line 2688 "y.tab.c"
+#line 2991 "y.tab.c"
 break;
 case 87:
-#line 1077 "src/gramatica.y"
+#line 1373 "src/gramatica.y"
 	{
         yyval.info_expr.es_comptime = false;
         yyval.info_expr.simbolo_ref = NULL;
-        yyval.info_expr.tipo = TIPO_NO_ASIGNADO;
+        yyval.info_expr.tipo = yystack.l_mark[0].tipo_dato;
     }
-#line 2697 "y.tab.c"
+#line 3000 "y.tab.c"
 break;
 case 88:
-#line 1083 "src/gramatica.y"
+#line 1379 "src/gramatica.y"
 	{
         yyval.info_expr.es_comptime = false;
         yyval.info_expr.simbolo_ref = NULL;
-        yyval.info_expr.tipo = TIPO_NO_ASIGNADO;
+        yyval.info_expr.tipo = yystack.l_mark[0].tipo_dato;
     }
-#line 2706 "y.tab.c"
+#line 3009 "y.tab.c"
 break;
 case 89:
-#line 1089 "src/gramatica.y"
+#line 1385 "src/gramatica.y"
 	{
         polaca_emitir_operador("TOSF", yylineno);
         yyval.info_expr.es_comptime = yystack.l_mark[-1].info_expr.es_comptime;
@@ -2714,10 +3017,10 @@ case 89:
         yyval.info_expr.val_int = (long)yyval.info_expr.val_float;
         yyval.info_expr.simbolo_ref = NULL;
     }
-#line 2718 "y.tab.c"
+#line 3021 "y.tab.c"
 break;
 case 90:
-#line 1098 "src/gramatica.y"
+#line 1394 "src/gramatica.y"
 	{
         if (yystack.l_mark[0].simbolo != NULL) {
             polaca_emitir_simbolo(yystack.l_mark[0].simbolo, yylineno);
@@ -2728,7 +3031,7 @@ case 90:
                 yyval.info_expr.val_int = parsear_valor_entero(yystack.l_mark[0].simbolo->lexema);
                 yyval.info_expr.val_float = (double)yyval.info_expr.val_int;
             } else {
-                yyval.info_expr.val_float = atof(yystack.l_mark[0].simbolo->lexema);
+                yyval.info_expr.val_float = parsear_valor_float(yystack.l_mark[0].simbolo->lexema);
                 yyval.info_expr.val_int = (long)yyval.info_expr.val_float;
             }
         } else {
@@ -2737,79 +3040,93 @@ case 90:
             yyval.info_expr.tipo = TIPO_NO_ASIGNADO;
         }
     }
-#line 2741 "y.tab.c"
+#line 3044 "y.tab.c"
 break;
 case 91:
-#line 1121 "src/gramatica.y"
+#line 1417 "src/gramatica.y"
 	{
-        finalizar_invocacion_con_orden();
+        yyval.tipo_dato = finalizar_invocacion_con_orden();
     }
-#line 2748 "y.tab.c"
+#line 3051 "y.tab.c"
 break;
 case 92:
-#line 1125 "src/gramatica.y"
-	{ yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; }
-#line 2753 "y.tab.c"
+#line 1421 "src/gramatica.y"
+	{ yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; yyval.tipo_dato = TIPO_NO_ASIGNADO; }
+#line 3056 "y.tab.c"
 break;
 case 93:
-#line 1130 "src/gramatica.y"
+#line 1426 "src/gramatica.y"
 	{
         iniciar_invocacion(yystack.l_mark[-1].simbolo->lexema, yylineno);
     }
-#line 2760 "y.tab.c"
+#line 3063 "y.tab.c"
 break;
 case 94:
-#line 1137 "src/gramatica.y"
+#line 1433 "src/gramatica.y"
 	{
-        finalizar_invocacion_con_orden();
+        yyval.tipo_dato = finalizar_invocacion_con_orden();
     }
-#line 2767 "y.tab.c"
+#line 3070 "y.tab.c"
 break;
 case 95:
-#line 1141 "src/gramatica.y"
-	{ yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; }
-#line 2772 "y.tab.c"
+#line 1437 "src/gramatica.y"
+	{ yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; yyval.tipo_dato = TIPO_NO_ASIGNADO; }
+#line 3075 "y.tab.c"
 break;
 case 96:
-#line 1146 "src/gramatica.y"
+#line 1442 "src/gramatica.y"
 	{
+        Simbolo *metodo_sym = NULL;
+        Simbolo *cls_metodo = NULL;
+        bool error_reportado = false;
         Simbolo *obj = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-3].simbolo->lexema);
         if (!obj || obj->uso != USO_OBJETO) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "El identificador '%s' no es un objeto válido.", yystack.l_mark[-3].simbolo->lexema);
+            error_reportado = true;
         } else if (obj->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), obj->tipo_clase);
+            Simbolo *cls = buscar_clase_por_tipo(obtener_tabla_simbolos(), obj->tipo_clase);
             if (cls) {
                 ResultadoBusquedaMiembro res_m;
-                resolver_miembro_herencia(obtener_tabla_simbolos(), cls, yystack.l_mark[-1].simbolo->lexema, yylineno, &res_m);
+                if (resolver_miembro_herencia(obtener_tabla_simbolos(), cls, yystack.l_mark[-1].simbolo->lexema, yylineno, &res_m)) {
+                    if (res_m.uso == USO_FUNCION) {
+                        metodo_sym = res_m.simbolo_metodo;
+                        cls_metodo = res_m.simbolo_clase_origen;
+                    } else {
+                        registrar_error(ETAPA_SEMANTICO, yylineno, "El miembro '%s' de la clase '%s' no es un método invocable.", yystack.l_mark[-1].simbolo->lexema, cls->nombre_original ? cls->nombre_original : obj->tipo_clase);
+                        error_reportado = true;
+                    }
+                } else {
+                    error_reportado = true;
+                }
             }
         }
-        iniciar_invocacion(yystack.l_mark[-1].simbolo->lexema, yylineno);
+        iniciar_invocacion_simbolo(metodo_sym, (obj && obj->uso == USO_OBJETO) ? obj : NULL, cls_metodo, error_reportado, yystack.l_mark[-1].simbolo->lexema, yylineno);
     }
-#line 2789 "y.tab.c"
+#line 3106 "y.tab.c"
 break;
 case 98:
-#line 1164 "src/gramatica.y"
+#line 1474 "src/gramatica.y"
 	{ yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; }
-#line 2794 "y.tab.c"
+#line 3111 "y.tab.c"
 break;
 case 99:
-#line 1169 "src/gramatica.y"
+#line 1479 "src/gramatica.y"
 	{
         long val = parsear_valor_entero(yystack.l_mark[0].simbolo ? yystack.l_mark[0].simbolo->lexema : "0");
         agregar_orden_invocacion((int)val);
     }
-#line 2802 "y.tab.c"
+#line 3119 "y.tab.c"
 break;
 case 101:
-#line 1175 "src/gramatica.y"
+#line 1485 "src/gramatica.y"
 	{
         long val = parsear_valor_entero(yystack.l_mark[0].simbolo ? yystack.l_mark[0].simbolo->lexema : "0");
         agregar_orden_invocacion((int)val);
     }
-#line 2810 "y.tab.c"
+#line 3127 "y.tab.c"
 break;
 case 106:
-#line 1193 "src/gramatica.y"
+#line 1503 "src/gramatica.y"
 	{
         if (tope_invocaciones > 0) {
             Invocacion *inv = &pila_invocaciones[tope_invocaciones - 1];
@@ -2822,141 +3139,152 @@ case 106:
             }
         }
     }
-#line 2826 "y.tab.c"
+#line 3143 "y.tab.c"
 break;
 case 107:
-#line 1209 "src/gramatica.y"
+#line 1519 "src/gramatica.y"
 	{
         Polaca *p = crear_polaca("param_tmp");
         polaca_apilar_actual(p);
     }
-#line 2834 "y.tab.c"
+#line 3151 "y.tab.c"
 break;
 case 108:
-#line 1217 "src/gramatica.y"
+#line 1527 "src/gramatica.y"
 	{
         yyval.info_expr = yystack.l_mark[0].info_expr;
     }
-#line 2841 "y.tab.c"
+#line 3158 "y.tab.c"
 break;
 case 109:
-#line 1220 "src/gramatica.y"
+#line 1530 "src/gramatica.y"
 	{
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-1].simbolo->lexema);
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", yystack.l_mark[-1].simbolo->lexema);
             s = yystack.l_mark[-1].simbolo;
+        } else if (s->uso == USO_FUNCION || s->uso == USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede asignar a '%s' porque no es una variable u objeto.", yystack.l_mark[-1].simbolo->lexema);
         }
         polaca_emitir_simbolo(s, yylineno);
     }
-#line 2853 "y.tab.c"
+#line 3172 "y.tab.c"
 break;
 case 110:
-#line 1228 "src/gramatica.y"
+#line 1540 "src/gramatica.y"
 	{
         polaca_emitir_operador(":=", yylineno);
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-3].simbolo->lexema);
-        polaca_emitir_simbolo(s ? s : yystack.l_mark[-3].simbolo, yylineno);
-        validar_compatibilidad_asignacion(s, yystack.l_mark[0].info_expr.tipo, yystack.l_mark[0].info_expr.es_comptime, yystack.l_mark[0].info_expr.val_int, yystack.l_mark[0].info_expr.val_float, yylineno);
+        validar_asignacion_completa(s, yystack.l_mark[0].info_expr, yylineno);
+        emitir_valor_comptime_o_simbolo(s ? s : yystack.l_mark[-3].simbolo, yylineno);
         yyval.info_expr.es_comptime = false;
         yyval.info_expr.tipo = yystack.l_mark[0].info_expr.tipo;
         yyval.info_expr.simbolo_ref = s;
     }
-#line 2866 "y.tab.c"
+#line 3185 "y.tab.c"
 break;
 case 111:
-#line 1241 "src/gramatica.y"
+#line 1553 "src/gramatica.y"
 	{ cant_errores++; }
-#line 2871 "y.tab.c"
+#line 3190 "y.tab.c"
 break;
 case 112:
-#line 1243 "src/gramatica.y"
+#line 1555 "src/gramatica.y"
 	{ cant_errores++; }
-#line 2876 "y.tab.c"
+#line 3195 "y.tab.c"
 break;
 case 113:
-#line 1248 "src/gramatica.y"
+#line 1560 "src/gramatica.y"
 	{
+        if (yystack.l_mark[0].simbolo != NULL && parsear_valor_entero(yystack.l_mark[0].simbolo->lexema) > 32767) {
+            registrar_error(ETAPA_LEXICO, yylineno, "Constante entera positiva '%s' fuera del rango de 16 bits con signo [-32768..32767].", yystack.l_mark[0].simbolo->lexema);
+        }
         yyval.simbolo = yystack.l_mark[0].simbolo;
     }
-#line 2883 "y.tab.c"
+#line 3205 "y.tab.c"
 break;
 case 114:
-#line 1252 "src/gramatica.y"
+#line 1567 "src/gramatica.y"
 	{
         yyval.simbolo = yystack.l_mark[0].simbolo;
     }
-#line 2890 "y.tab.c"
+#line 3212 "y.tab.c"
 break;
 case 115:
-#line 1256 "src/gramatica.y"
+#line 1571 "src/gramatica.y"
 	{
+        if (yystack.l_mark[0].simbolo != NULL && parsear_valor_entero(yystack.l_mark[0].simbolo->lexema) > 32767) {
+            registrar_error(ETAPA_LEXICO, yylineno, "Constante entera positiva '+%s' fuera del rango de 16 bits con signo [-32768..32767].", yystack.l_mark[0].simbolo->lexema);
+        }
         yyval.simbolo = yystack.l_mark[0].simbolo;
     }
-#line 2897 "y.tab.c"
+#line 3222 "y.tab.c"
 break;
 case 116:
-#line 1260 "src/gramatica.y"
+#line 1578 "src/gramatica.y"
 	{
         yyval.simbolo = yystack.l_mark[0].simbolo;
     }
-#line 2904 "y.tab.c"
+#line 3229 "y.tab.c"
 break;
 case 117:
-#line 1264 "src/gramatica.y"
+#line 1582 "src/gramatica.y"
 	{
         yyval.simbolo = (yystack.l_mark[0].simbolo != NULL) ? cambiar_signo_constante(yystack.l_mark[0].simbolo, -1) : NULL;
     }
-#line 2911 "y.tab.c"
+#line 3236 "y.tab.c"
 break;
 case 118:
-#line 1268 "src/gramatica.y"
+#line 1586 "src/gramatica.y"
 	{
         yyval.simbolo = (yystack.l_mark[0].simbolo != NULL) ? cambiar_signo_constante(yystack.l_mark[0].simbolo, -1) : NULL;
     }
-#line 2918 "y.tab.c"
+#line 3243 "y.tab.c"
 break;
 case 119:
-#line 1272 "src/gramatica.y"
+#line 1590 "src/gramatica.y"
 	{
         yyval.simbolo = NULL;
     }
-#line 2925 "y.tab.c"
+#line 3250 "y.tab.c"
 break;
 case 120:
-#line 1276 "src/gramatica.y"
+#line 1594 "src/gramatica.y"
 	{
         yyval.simbolo = NULL;
     }
-#line 2932 "y.tab.c"
+#line 3257 "y.tab.c"
 break;
 case 121:
-#line 1280 "src/gramatica.y"
+#line 1598 "src/gramatica.y"
 	{
         yyval.simbolo = NULL;
     }
-#line 2939 "y.tab.c"
+#line 3264 "y.tab.c"
 break;
 case 123:
-#line 1288 "src/gramatica.y"
+#line 1606 "src/gramatica.y"
 	{ yyerror("Error: Estructura IF mal cerrada (posiblemente falta END_IF o el delimitador ';')."); yyerrok; }
-#line 2944 "y.tab.c"
+#line 3269 "y.tab.c"
 break;
 case 124:
-#line 1290 "src/gramatica.y"
+#line 1608 "src/gramatica.y"
 	{ yyerror("Error: Falta '(' en la condición de selección."); yyerrok; }
-#line 2949 "y.tab.c"
+#line 3274 "y.tab.c"
 break;
 case 125:
-#line 1292 "src/gramatica.y"
+#line 1610 "src/gramatica.y"
 	{ yyerror("Error: Falta ')' en la condición de selección."); yyerrok; }
-#line 2954 "y.tab.c"
+#line 3279 "y.tab.c"
 break;
 case 126:
-#line 1297 "src/gramatica.y"
+#line 1615 "src/gramatica.y"
 	{
-        if (tope_condicion < 32) {
-            pila_condicion_comptime[tope_condicion++] = ultima_condicion_comptime;
+        if (tope_if_comptime < 32) {
+            pila_if_comptime[tope_if_comptime].es_comptime = ultima_condicion_comptime;
+            pila_if_comptime[tope_if_comptime].valor_cond = ultima_condicion_valor;
+            pila_if_comptime[tope_if_comptime].en_else = false;
+            tope_if_comptime++;
         }
         if (!ultima_condicion_comptime) {
             anidamiento_control_no_comptime++;
@@ -2965,13 +3293,13 @@ case 126:
         polaca_emitir_operador("BF", yylineno);
         polaca_apilar_salto(celda_bf);
     }
-#line 2969 "y.tab.c"
+#line 3297 "y.tab.c"
 break;
 case 127:
-#line 1312 "src/gramatica.y"
+#line 1633 "src/gramatica.y"
 	{
-        if (tope_condicion > 0) {
-            bool c_comp = pila_condicion_comptime[--tope_condicion];
+        if (tope_if_comptime > 0) {
+            bool c_comp = pila_if_comptime[--tope_if_comptime].es_comptime;
             if (!c_comp) {
                 anidamiento_control_no_comptime--;
             }
@@ -2979,13 +3307,13 @@ case 127:
         int celda_bi = polaca_desapilar_salto();
         polaca_poner_destino(celda_bi, polaca_posicion_actual());
     }
-#line 2983 "y.tab.c"
+#line 3311 "y.tab.c"
 break;
 case 128:
-#line 1323 "src/gramatica.y"
+#line 1644 "src/gramatica.y"
 	{
-        if (tope_condicion > 0) {
-            bool c_comp = pila_condicion_comptime[--tope_condicion];
+        if (tope_if_comptime > 0) {
+            bool c_comp = pila_if_comptime[--tope_if_comptime].es_comptime;
             if (!c_comp) {
                 anidamiento_control_no_comptime--;
             }
@@ -2993,47 +3321,75 @@ case 128:
         int celda_bf = polaca_desapilar_salto();
         polaca_poner_destino(celda_bf, polaca_posicion_actual());
     }
-#line 2997 "y.tab.c"
+#line 3325 "y.tab.c"
 break;
 case 129:
-#line 1337 "src/gramatica.y"
+#line 1658 "src/gramatica.y"
 	{
+        if (tope_if_comptime > 0) {
+            pila_if_comptime[tope_if_comptime - 1].en_else = true;
+        }
         int celda_bi = polaca_emitir_celda_vacia(yylineno);
         polaca_emitir_operador("BI", yylineno);
         int celda_bf = polaca_desapilar_salto();
         polaca_poner_destino(celda_bf, polaca_posicion_actual());
         polaca_apilar_salto(celda_bi);
     }
-#line 3008 "y.tab.c"
+#line 3339 "y.tab.c"
 break;
 case 132:
-#line 1353 "src/gramatica.y"
+#line 1677 "src/gramatica.y"
 	{
         if (tope_from > 0) {
             ContextoFrom ctx = pila_from[--tope_from];
+            if (anidamiento_control_no_comptime > 0) {
+                anidamiento_control_no_comptime--;
+            }
 
-            polaca_emitir_simbolo(ctx.id_control, yylineno);
-            polaca_emitir_simbolo(ctx.id_control, yylineno);
-            polaca_emitir_simbolo(ctx.cte3_sym, yylineno);
-            polaca_emitir_operador(ctx.ascendente ? "+" : "-", yylineno);
-            polaca_emitir_operador(":=", yylineno);
+            if (!ctx.es_condicional) {
+                polaca_emitir_simbolo(ctx.id_control, yylineno);
+                polaca_emitir_simbolo(ctx.id_control, yylineno);
+                polaca_emitir_simbolo(ctx.cte3_sym, yylineno);
+                polaca_emitir_operador(ctx.ascendente ? "+" : "-", yylineno);
+                polaca_emitir_operador(":=", yylineno);
+            }
 
             int celda_bi = polaca_emitir_celda_vacia(yylineno);
             polaca_poner_destino(celda_bi, ctx.pos_inicio_prueba);
             polaca_emitir_operador("BI", yylineno);
 
-            polaca_poner_destino(ctx.celda_bf, polaca_posicion_actual());
+            if (ctx.celda_bf >= 0) {
+                polaca_poner_destino(ctx.celda_bf, polaca_posicion_actual());
+            }
         }
     }
-#line 3029 "y.tab.c"
+#line 3367 "y.tab.c"
 break;
 case 135:
-#line 1379 "src/gramatica.y"
+#line 1710 "src/gramatica.y"
+	{
+        anidamiento_control_no_comptime++;
+        if (tope_from < 32) {
+            pila_from[tope_from].es_condicional = true;
+            pila_from[tope_from].id_control = NULL;
+            pila_from[tope_from].pos_inicio_prueba = polaca_posicion_actual();
+            pila_from[tope_from].celda_bf = -1;
+            tope_from++;
+        }
+    }
+#line 3381 "y.tab.c"
+break;
+case 136:
+#line 1724 "src/gramatica.y"
 	{
         Simbolo *id_sym = buscar_identificador_semantico(obtener_tabla_simbolos(), yystack.l_mark[-6].simbolo->lexema);
         if (!id_sym) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable de control '%s' no declarada o fuera de alcance.", yystack.l_mark[-6].simbolo->lexema);
             id_sym = yystack.l_mark[-6].simbolo;
+        } else if (id_sym->uso == USO_VARIABLE_COMPTIME) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "La variable COMPTIME '%s' no puede utilizarse como variable de control del ciclo FROM.", yystack.l_mark[-6].simbolo->lexema);
+        } else if (id_sym->uso != USO_VARIABLE && id_sym->uso != USO_PARAMETRO) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "El identificador '%s' no es una variable válida para controlar el ciclo FROM.", yystack.l_mark[-6].simbolo->lexema);
         } else if (id_sym->tipo != TIPO_INTEGER) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "La variable de control '%s' del ciclo FROM debe ser de tipo INTEGER.", yystack.l_mark[-6].simbolo->lexema);
         }
@@ -3056,6 +3412,10 @@ case 135:
         long v2 = c2 ? parsear_valor_entero(c2->lexema) : 0;
         long v3 = c3 ? parsear_valor_entero(c3->lexema) : 1;
 
+        if (c3 && c3->tipo == TIPO_INTEGER && v3 <= 0) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "La constante de paso (BY) del ciclo FROM debe ser un entero positivo mayor que 0.");
+        }
+
         bool asc = (v1 <= v2);
 
         polaca_emitir_simbolo(id_sym, yylineno);
@@ -3071,7 +3431,9 @@ case 135:
         int celda_bf = polaca_emitir_celda_vacia(yylineno);
         polaca_emitir_operador("BF", yylineno);
 
+        anidamiento_control_no_comptime++;
         if (tope_from < 32) {
+            pila_from[tope_from].es_condicional = false;
             pila_from[tope_from].id_control = id_sym;
             pila_from[tope_from].cte1_val = v1;
             pila_from[tope_from].cte2_val = v2;
@@ -3085,38 +3447,62 @@ case 135:
             tope_from++;
         }
     }
-#line 3089 "y.tab.c"
+#line 3451 "y.tab.c"
 break;
 case 137:
-#line 1437 "src/gramatica.y"
-	{ yyerror("Error: Falta identificador (ID) en el encabezado."); yyerrok; }
-#line 3094 "y.tab.c"
+#line 1791 "src/gramatica.y"
+	{
+        int celda_bf = polaca_emitir_celda_vacia(yylineno);
+        polaca_emitir_operador("BF", yylineno);
+        if (tope_from > 0) {
+            pila_from[tope_from - 1].celda_bf = celda_bf;
+        }
+    }
+#line 3462 "y.tab.c"
 break;
 case 138:
-#line 1439 "src/gramatica.y"
-	{ yyerror("Error: Falta 'TO' en el encabezado de la iteración."); yyerrok; }
-#line 3099 "y.tab.c"
+#line 1799 "src/gramatica.y"
+	{ yyerror("Error: Falta identificador (ID) en el encabezado."); yyerrok; }
+#line 3467 "y.tab.c"
 break;
 case 139:
-#line 1441 "src/gramatica.y"
-	{ yyerror("Error: Falta '(' en la condición de la iteración."); yyerrok; }
-#line 3104 "y.tab.c"
+#line 1801 "src/gramatica.y"
+	{ yyerror("Error: Falta 'TO' en el encabezado de la iteración."); yyerrok; }
+#line 3472 "y.tab.c"
 break;
 case 140:
-#line 1443 "src/gramatica.y"
-	{ yyerror("Error: Falta ')' en la condición de la iteración."); yyerrok; }
-#line 3109 "y.tab.c"
+#line 1803 "src/gramatica.y"
+	{ yyerror("Error: Falta '(' en la condición de la iteración."); yyerrok; }
+#line 3477 "y.tab.c"
 break;
 case 141:
-#line 1445 "src/gramatica.y"
-	{ yyerror("Error: Falta CTE en el encabezado."); yyerrok; }
-#line 3114 "y.tab.c"
+#line 1805 "src/gramatica.y"
+	{ if (tope_from > 0) tope_from--; if (anidamiento_control_no_comptime > 0) anidamiento_control_no_comptime--; yyerror("Error: Falta ')' en la condición de la iteración."); yyerrok; }
+#line 3482 "y.tab.c"
 break;
-case 145:
-#line 1459 "src/gramatica.y"
+case 142:
+#line 1807 "src/gramatica.y"
+	{ yyerror("Error: Falta CTE en el encabezado."); yyerrok; }
+#line 3487 "y.tab.c"
+break;
+case 146:
+#line 1821 "src/gramatica.y"
 	{
         ultima_condicion_comptime = (yystack.l_mark[-2].info_expr.es_comptime && yystack.l_mark[0].info_expr.es_comptime);
-        if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
+        ultima_condicion_valor = true;
+        if (ultima_condicion_comptime) {
+            double v1 = (yystack.l_mark[-2].info_expr.tipo == TIPO_SINGLEF) ? yystack.l_mark[-2].info_expr.val_float : (double)yystack.l_mark[-2].info_expr.val_int;
+            double v2 = (yystack.l_mark[0].info_expr.tipo == TIPO_SINGLEF) ? yystack.l_mark[0].info_expr.val_float : (double)yystack.l_mark[0].info_expr.val_int;
+            if (strcmp(yystack.l_mark[-1].cadena, "<") == 0) ultima_condicion_valor = (v1 < v2);
+            else if (strcmp(yystack.l_mark[-1].cadena, ">") == 0) ultima_condicion_valor = (v1 > v2);
+            else if (strcmp(yystack.l_mark[-1].cadena, "<=") == 0) ultima_condicion_valor = (v1 <= v2);
+            else if (strcmp(yystack.l_mark[-1].cadena, ">=") == 0) ultima_condicion_valor = (v1 >= v2);
+            else if (strcmp(yystack.l_mark[-1].cadena, "==") == 0) ultima_condicion_valor = (v1 == v2);
+            else if (strcmp(yystack.l_mark[-1].cadena, "!=") == 0) ultima_condicion_valor = (v1 != v2);
+        }
+        if (yystack.l_mark[-2].info_expr.tipo == TIPO_CLASE || yystack.l_mark[0].info_expr.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten comparaciones relacionales sobre objetos.");
+        } else if (yystack.l_mark[-2].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[0].info_expr.tipo != TIPO_NO_ASIGNADO && yystack.l_mark[-2].info_expr.tipo != yystack.l_mark[0].info_expr.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -3127,39 +3513,39 @@ case 145:
         }
         polaca_emitir_operador(yystack.l_mark[-1].cadena, yylineno);
     }
-#line 3131 "y.tab.c"
-break;
-case 146:
-#line 1475 "src/gramatica.y"
-	{ yyval.cadena = "<"; }
-#line 3136 "y.tab.c"
+#line 3517 "y.tab.c"
 break;
 case 147:
-#line 1476 "src/gramatica.y"
-	{ yyval.cadena = ">"; }
-#line 3141 "y.tab.c"
+#line 1850 "src/gramatica.y"
+	{ yyval.cadena = "<"; }
+#line 3522 "y.tab.c"
 break;
 case 148:
-#line 1477 "src/gramatica.y"
-	{ yyval.cadena = ">="; }
-#line 3146 "y.tab.c"
+#line 1851 "src/gramatica.y"
+	{ yyval.cadena = ">"; }
+#line 3527 "y.tab.c"
 break;
 case 149:
-#line 1478 "src/gramatica.y"
-	{ yyval.cadena = "<="; }
-#line 3151 "y.tab.c"
+#line 1852 "src/gramatica.y"
+	{ yyval.cadena = ">="; }
+#line 3532 "y.tab.c"
 break;
 case 150:
-#line 1479 "src/gramatica.y"
-	{ yyval.cadena = "=="; }
-#line 3156 "y.tab.c"
+#line 1853 "src/gramatica.y"
+	{ yyval.cadena = "<="; }
+#line 3537 "y.tab.c"
 break;
 case 151:
-#line 1480 "src/gramatica.y"
-	{ yyval.cadena = "!="; }
-#line 3161 "y.tab.c"
+#line 1854 "src/gramatica.y"
+	{ yyval.cadena = "=="; }
+#line 3542 "y.tab.c"
 break;
-#line 3163 "y.tab.c"
+case 152:
+#line 1855 "src/gramatica.y"
+	{ yyval.cadena = "!="; }
+#line 3547 "y.tab.c"
+break;
+#line 3549 "y.tab.c"
     default:
         break;
     }

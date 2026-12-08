@@ -28,15 +28,16 @@ BEGIN
     contador := 0$i;
     acum := 0$i;
 
-    // Inicializacion de atributos de objeto y herencia
-    mi_circulo.id := 1$i;
-    mi_circulo.radio := 5$i;
+    // Inicializacion de atributos de objeto y herencia por acceso posicional (Tema 29)
+    // 0: id (base_figura), 1: escala (base_figura), 2: radio (circulo)
+    mi_circulo[0$i] := 1$i;
+    mi_circulo[2$i] := 5$i;
 
-    // Acceso posicional a atributo (Tema 29)
+    // Reasignacion posicional del atributo 0
     mi_circulo[0$i] := 10$i;
 
     // Llamada a funcion con orden (Tema 19)
-    acum := doblar(mi_circulo.radio)[1$i];
+    acum := doblar(mi_circulo[2$i])[1$i];
     POUT("Valor doblado:");
     POUT(acum);
 

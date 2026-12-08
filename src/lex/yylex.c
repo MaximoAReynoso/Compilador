@@ -4,10 +4,11 @@
 
 #include "tabla_simbolos.h"
 #include "acciones_semanticas.h"
+#include "errores.h"
 #include "y.tab.h"
 
 #define CANT_ESTADOS 16  //rangos de la matriz de transicion y acciones semanticas
-#define CANT_INPUTS 128
+#define CANT_INPUTS 256
 
 int yylineno = 1;
 char buffer_lexema[1024] = "";
@@ -34,6 +35,7 @@ void init_lexer(){
 // Llenado de la matriz de transiciones
     matriz_transicion[0][32] = 0;      // " "
     matriz_transicion[0][9] = 0;       // tab
+    matriz_transicion[0][13] = 0;      // \r
     matriz_transicion[0][10] = 0;      // \n
     matriz_transicion[9][10] = 0;      // fin comentario
 
@@ -116,6 +118,7 @@ void init_lexer(){
 //llenado de la matriz de acciones semanticas
     matriz_acciones[0][32] = as_consume;                // " "
     matriz_acciones[0][9] = as_consume;                 // tab
+    matriz_acciones[0][13] = as_consume;                // \r
     matriz_acciones[0][10] = as_count_line;             // \n
     matriz_acciones[9][10] = as_consume_comment;        // fin comentario
 
@@ -201,6 +204,13 @@ int yylex(){
     AccionSemantica accion;
 
     while ((c = fgetc(archivo_fuente)) != EOF){
+        if (c < 0 || c >= CANT_INPUTS) {
+            registrar_error(ETAPA_LEXICO, yylineno, "Caracter fuera de rango (codigo %d).", c);
+            estado = 0;
+            longitud_lexema = 0;
+            buffer_lexema[0] = '\0';
+            continue;
+        }
         int estado_anterior = estado;
         accion = matriz_acciones[estado][c];
         estado = matriz_transicion[estado][c];
@@ -232,15 +242,14 @@ int yylex(){
                     ungetc(c, archivo_fuente);
                 }
 
-                printf("Error léxico en línea %d: sufijo inválido en constante entera '%s'; se esperaba '$i'.\n",
-                       yylineno, lexema_invalido);
+                registrar_error(ETAPA_LEXICO, yylineno, "Sufijo invalido en constante entera '%s'; se esperaba '$i'.", lexema_invalido);
                 longitud_lexema = 0;
                 buffer_lexema[0] = '\0';
                 estado = 0;
                 yylval.simbolo = NULL;
                 return ERROR_LEXICO;
             }
-            printf("Error lexico en linea %d: caracter inesperado '%c' (ascii %d)\n", yylineno,c,c);
+            registrar_error(ETAPA_LEXICO, yylineno, "Caracter inesperado '%c' (ascii %d).", c, c);
             estado = 0;
             longitud_lexema = 0;
             buffer_lexema[0] = '\0';
@@ -275,12 +284,12 @@ int yylex(){
             longitud_lexema = 0;
             buffer_lexema[0] = '\0';
         } else if (estado == 3) {
-            printf("Error lexico en linea %d: cadena no cerrada antes de fin de archivo\n", yylineno);
+            registrar_error(ETAPA_LEXICO, yylineno, "Cadena no cerrada antes de fin de archivo.");
             estado = 0;
             longitud_lexema = 0;
             buffer_lexema[0] = '\0';
         } else {
-            printf("Error lexico en linea %d: fin de archivo inesperado\n", yylineno);
+            registrar_error(ETAPA_LEXICO, yylineno, "Fin de archivo inesperado.");
             estado = 0;
             longitud_lexema = 0;
             buffer_lexema[0] = '\0';

@@ -42,7 +42,10 @@ int main(int argc, char* argv[]) {
     init_lexer();
     set_lexer_file(file);
 
-    yyparse();
+    int parse_res = yyparse();
+    if (parse_res != 0 && cantidad_errores() == 0) {
+        registrar_error(ETAPA_SINTACTICO, yylineno, "Error de sintaxis.");
+    }
 
     fclose(file);
 

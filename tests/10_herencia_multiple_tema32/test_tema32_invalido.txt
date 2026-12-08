@@ -2,12 +2,18 @@ test_tema32_invalido
 
 CLASS base_a cod_a
 BEGIN
-    INTEGER miembro_comun;
+    INTEGER FUNCTION miembro_comun(INTEGER p)
+    BEGIN
+        ret(p + 1$i);
+    END;
 END;
 
 CLASS base_b cod_b
 BEGIN
-    INTEGER miembro_comun;
+    INTEGER FUNCTION miembro_comun(INTEGER p)
+    BEGIN
+        ret(p + 2$i);
+    END;
 END;
 
 CLASS derivada cod_der EXTENDS base_a, base_b
@@ -20,5 +26,5 @@ INTEGER x;
 
 BEGIN
     // Error semantico: miembro_comun existe en base_a y base_b (Tema 32 - Opcion 3)
-    x := d.miembro_comun;
+    x := d.miembro_comun(1$i)[1$i];
 END;

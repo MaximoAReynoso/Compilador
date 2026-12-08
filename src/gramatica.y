@@ -17,6 +17,7 @@ static int cant_vars_declaradas = 0;
 
 /* Contexto FROM - REPEAT */
 typedef struct {
+    bool es_condicional;
     Simbolo *id_control;
     long cte1_val;
     long cte2_val;
@@ -43,12 +44,29 @@ static long parsear_valor_entero(const char *lexema) {
     return strtol(buf, &endptr, 10);
 }
 
+static double parsear_valor_float(const char *lexema) {
+    if (!lexema) return 0.0;
+    char buf[64];
+    strncpy(buf, lexema, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    for (int i = 0; buf[i] != '\0'; i++) {
+        if (buf[i] == 's' || buf[i] == 'S') {
+            buf[i] = 'e';
+        }
+    }
+    return strtod(buf, NULL);
+}
+
 static Simbolo *pila_fn_decl[32];
+static bool pila_fn_tiene_ret[32];
 static int tope_fn_decl = 0;
 
 /* Orden de evaluación de parámetros */
 typedef struct {
     Simbolo *fn_simbolo;
+    Simbolo *obj_receptor;
+    Simbolo *cls_metodo;
+    bool error_ya_reportado;
     char *nombre_fn;
     Polaca *args_polaca[16];
     bool args_comptime[16];
@@ -61,15 +79,73 @@ typedef struct {
 static Invocacion pila_invocaciones[16];
 static int tope_invocaciones = 0;
 
-static void iniciar_invocacion(const char *nombre_fn, int linea) {
+static void iniciar_invocacion_simbolo(Simbolo *fn_simbolo, Simbolo *obj_receptor, Simbolo *cls_metodo, bool error_ya_reportado, const char *nombre_fn, int linea) {
     if (tope_invocaciones < 16) {
         Invocacion *inv = &pila_invocaciones[tope_invocaciones++];
         inv->nombre_fn = strdup(nombre_fn ? nombre_fn : "");
-        inv->fn_simbolo = buscar_identificador_semantico(obtener_tabla_simbolos(), nombre_fn);
+        inv->fn_simbolo = fn_simbolo;
+        inv->obj_receptor = obj_receptor;
+        inv->cls_metodo = cls_metodo;
+        inv->error_ya_reportado = error_ya_reportado;
         inv->cant_args = 0;
         inv->cant_orden = 0;
         inv->linea = linea;
     }
+}
+
+static void iniciar_invocacion(const char *nombre_fn, int linea) {
+    iniciar_invocacion_simbolo(
+        buscar_identificador_semantico(obtener_tabla_simbolos(), nombre_fn),
+        NULL,
+        NULL,
+        false,
+        nombre_fn,
+        linea
+    );
+}
+
+static void emitir_copia_atributos_metodo_rec(TablaSimbolos *ts, Simbolo *cls, Simbolo *obj, bool hacia_clase, int linea, Simbolo **visitados, int *cant_vis) {
+    if (!ts || !cls || !obj || *cant_vis >= 64) return;
+    for (int v = 0; v < *cant_vis; v++) {
+        if (visitados[v] == cls) return;
+    }
+    visitados[(*cant_vis)++] = cls;
+
+    for (int p = 0; p < cls->cant_padres; p++) {
+        Simbolo *padre = buscar_clase_por_tipo(ts, cls->clases_padre[p]);
+        if (padre) {
+            emitir_copia_atributos_metodo_rec(ts, padre, obj, hacia_clase, linea, visitados, cant_vis);
+        }
+    }
+    char ambito_cls[256];
+    snprintf(ambito_cls, sizeof(ambito_cls), "%s:%s",
+             cls->ambito ? cls->ambito : "main",
+             cls->nombre_original ? cls->nombre_original : cls->lexema);
+    for (AtributoClase *at = cls->atributos; at != NULL; at = at->siguiente) {
+        char *mangled_at = construir_mangled_name(at->nombre, ambito_cls);
+        Simbolo *s_attr = buscar_simbolo(ts, mangled_at);
+        free(mangled_at);
+        if (!s_attr) continue;
+        if (hacia_clase) {
+            polaca_emitir_simbolo(s_attr, linea);
+            polaca_emitir_simbolo(obj, linea);
+            polaca_emitir_operador(at->nombre, linea);
+            polaca_emitir_operador(".", linea);
+            polaca_emitir_operador(":=", linea);
+        } else {
+            polaca_emitir_simbolo(obj, linea);
+            polaca_emitir_operador(at->nombre, linea);
+            polaca_emitir_operador(".", linea);
+            polaca_emitir_simbolo(s_attr, linea);
+            polaca_emitir_operador(":=", linea);
+        }
+    }
+}
+
+static void emitir_copia_atributos_metodo(TablaSimbolos *ts, Simbolo *cls, Simbolo *obj, bool hacia_clase, int linea) {
+    Simbolo *visitados[64];
+    int cant_vis = 0;
+    emitir_copia_atributos_metodo_rec(ts, cls, obj, hacia_clase, linea, visitados, &cant_vis);
 }
 
 static void agregar_orden_invocacion(int val) {
@@ -81,19 +157,31 @@ static void agregar_orden_invocacion(int val) {
     }
 }
 
-static void finalizar_invocacion_con_orden(void) {
-    if (tope_invocaciones <= 0) return;
+static TipoDato finalizar_invocacion_con_orden(void) {
+    if (tope_invocaciones <= 0) return TIPO_NO_ASIGNADO;
     Invocacion inv = pila_invocaciones[--tope_invocaciones];
     Simbolo *fn = inv.fn_simbolo;
+    TipoDato tipo_ret = TIPO_NO_ASIGNADO;
 
     if (!fn) {
+        if (!inv.error_ya_reportado) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                inv.linea,
+                "Función o método '%s' no declarado o fuera de alcance.",
+                inv.nombre_fn ? inv.nombre_fn : "?"
+            );
+        }
+    } else if (fn->uso != USO_FUNCION) {
         registrar_error(
             ETAPA_SEMANTICO,
             inv.linea,
-            "Función o método '%s' no declarado o fuera de alcance.",
+            "El identificador '%s' no es una función invocable.",
             inv.nombre_fn ? inv.nombre_fn : "?"
         );
+        fn = NULL;
     } else {
+        tipo_ret = (fn->tipo_retorno != TIPO_NO_ASIGNADO) ? fn->tipo_retorno : fn->tipo;
         if (inv.cant_orden != fn->cant_parametros) {
             registrar_error(
                 ETAPA_SEMANTICO,
@@ -116,6 +204,9 @@ static void finalizar_invocacion_con_orden(void) {
         }
     }
 
+    bool orden_usado[16];
+    memset(orden_usado, 0, sizeof(orden_usado));
+
     for (int k = 0; k < inv.cant_orden; k++) {
         int idx = inv.orden[k] - 1;
         if (idx < 0 || (fn && idx >= fn->cant_parametros)) {
@@ -128,6 +219,19 @@ static void finalizar_invocacion_con_orden(void) {
                 inv.nombre_fn
             );
             continue;
+        }
+        if (idx < 16) {
+            if (orden_usado[idx]) {
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    inv.linea,
+                    "Índice de orden de evaluación %d duplicado en llamada a '%s'.",
+                    inv.orden[k],
+                    inv.nombre_fn
+                );
+                continue;
+            }
+            orden_usado[idx] = true;
         }
 
         Simbolo *s_formal = NULL;
@@ -182,21 +286,109 @@ static void finalizar_invocacion_con_orden(void) {
         }
     }
 
+    Simbolo *cls_copia = NULL;
+    if (fn != NULL && inv.obj_receptor != NULL) {
+        if (inv.cls_metodo != NULL) {
+            cls_copia = inv.cls_metodo;
+        } else if (inv.obj_receptor->tipo_clase != NULL) {
+            cls_copia = buscar_clase_por_tipo(obtener_tabla_simbolos(), inv.obj_receptor->tipo_clase);
+        }
+    }
+
+    if (cls_copia != NULL) {
+        emitir_copia_atributos_metodo(obtener_tabla_simbolos(), cls_copia, inv.obj_receptor, true, inv.linea);
+    }
+
     if (fn != NULL) {
         polaca_emitir_simbolo(fn, inv.linea);
     }
     polaca_emitir_operador("CALL", inv.linea);
 
+    if (cls_copia != NULL) {
+        emitir_copia_atributos_metodo(obtener_tabla_simbolos(), cls_copia, inv.obj_receptor, false, inv.linea);
+    }
+
     if (inv.nombre_fn) free(inv.nombre_fn);
+    return tipo_ret;
 }
 
 static Simbolo *clase_actual_declaracion = NULL;
+static int fn_depth_en_clase = 0;
 static char *lista_padres_declarados[16];
 static int cant_padres_declarados = 0;
 static int anidamiento_control_no_comptime = 0;
 static bool ultima_condicion_comptime = false;
-static bool pila_condicion_comptime[32];
-static int tope_condicion = 0;
+static bool ultima_condicion_valor = true;
+
+typedef struct {
+    bool es_comptime;
+    bool valor_cond;
+    bool en_else;
+} EstadoIfComptime;
+
+static EstadoIfComptime pila_if_comptime[32];
+static int tope_if_comptime = 0;
+
+static bool rama_comptime_activa(void) {
+    for (int i = 0; i < tope_if_comptime; i++) {
+        if (pila_if_comptime[i].es_comptime) {
+            bool activa = pila_if_comptime[i].en_else ? !pila_if_comptime[i].valor_cond : pila_if_comptime[i].valor_cond;
+            if (!activa) return false;
+        }
+    }
+    return true;
+}
+
+static void emitir_valor_comptime_o_simbolo(Simbolo *s, int linea);
+
+static void registrar_padres_clase(Simbolo *cls, int linea) {
+    if (cls == NULL || cant_padres_declarados <= 0) {
+        for (int p = 0; p < cant_padres_declarados; p++) {
+            free(lista_padres_declarados[p]);
+            lista_padres_declarados[p] = NULL;
+        }
+        cant_padres_declarados = 0;
+        return;
+    }
+
+    if (cls->cant_padres > 0) {
+        registrar_error(
+            ETAPA_SEMANTICO,
+            linea,
+            "Cláusula EXTENDS duplicada en la clase '%s'.",
+            cls->nombre_original ? cls->nombre_original : cls->lexema
+        );
+        for (int p = 0; p < cant_padres_declarados; p++) {
+            free(lista_padres_declarados[p]);
+            lista_padres_declarados[p] = NULL;
+        }
+        cant_padres_declarados = 0;
+        return;
+    }
+
+    TablaSimbolos *ts = obtener_tabla_simbolos();
+    cls->clases_padre = malloc(cant_padres_declarados * sizeof(char *));
+    cls->cant_padres = 0;
+    for (int p = 0; p < cant_padres_declarados; p++) {
+        Simbolo *padre = buscar_identificador_semantico(ts, lista_padres_declarados[p]);
+        if (!padre || padre->uso != USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, linea, "La clase base '%s' no está declarada o no es una clase válida.", lista_padres_declarados[p]);
+        } else if (padre == cls || clase_hereda_de(ts, padre, cls)) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                linea,
+                "Herencia cíclica detectada: la clase '%s' no puede heredar de '%s'.",
+                cls->nombre_original ? cls->nombre_original : cls->lexema,
+                lista_padres_declarados[p]
+            );
+        } else {
+            cls->clases_padre[cls->cant_padres++] = strdup(padre->lexema);
+        }
+        free(lista_padres_declarados[p]);
+        lista_padres_declarados[p] = NULL;
+    }
+    cant_padres_declarados = 0;
+}
 
 static void validar_compatibilidad_asignacion(Simbolo *dest, TipoDato tipo_expr, bool es_comptime, long val_int, double val_float, int linea) {
     if (!dest) return;
@@ -216,15 +408,29 @@ static void validar_compatibilidad_asignacion(Simbolo *dest, TipoDato tipo_expr,
                 "No se puede modificar la variable COMPTIME '%s' dentro de un contexto de control no determinable en tiempo de compilación.",
                 dest->nombre_original ? dest->nombre_original : dest->lexema
             );
-        } else {
+        } else if (rama_comptime_activa()) {
             dest->valor_comptime_valido = true;
             dest->valor_int = val_int;
             dest->valor_float = val_float;
         }
     }
 
-    if (dest->tipo != TIPO_NO_ASIGNADO && tipo_expr != TIPO_NO_ASIGNADO && dest->tipo != TIPO_CLASE && tipo_expr != TIPO_CLASE) {
-        if (dest->tipo == TIPO_SINGLEF && tipo_expr == TIPO_INTEGER) {
+    if (dest->tipo != TIPO_NO_ASIGNADO && tipo_expr != TIPO_NO_ASIGNADO) {
+        if (dest->tipo == TIPO_CLASE && tipo_expr != TIPO_CLASE) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                linea,
+                "Incompatibilidad de tipos en asignación: no se puede asignar '%s' a un objeto.",
+                tipo_dato_a_string(tipo_expr)
+            );
+        } else if (dest->tipo != TIPO_CLASE && tipo_expr == TIPO_CLASE) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                linea,
+                "Incompatibilidad de tipos en asignación: no se puede asignar un objeto a '%s'.",
+                tipo_dato_a_string(dest->tipo)
+            );
+        } else if (dest->tipo == TIPO_SINGLEF && tipo_expr == TIPO_INTEGER) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 linea,
@@ -236,6 +442,33 @@ static void validar_compatibilidad_asignacion(Simbolo *dest, TipoDato tipo_expr,
                 linea,
                 "Incompatibilidad de tipos en asignación: no se puede asignar SINGLEF a INTEGER."
             );
+        }
+    }
+}
+
+static void validar_asignacion_completa(Simbolo *dest, InfoExpr expr, int linea) {
+    if (!dest) return;
+    validar_compatibilidad_asignacion(dest, expr.tipo, expr.es_comptime, expr.val_int, expr.val_float, linea);
+
+    if (dest->uso == USO_OBJETO && dest->tipo == TIPO_CLASE && expr.tipo == TIPO_CLASE) {
+        Simbolo *orig = expr.simbolo_ref;
+        if (orig != NULL && orig->uso == USO_OBJETO && dest->tipo_clase && orig->tipo_clase) {
+            if (strcmp(dest->tipo_clase, orig->tipo_clase) != 0) {
+                Simbolo *cls_dest = buscar_clase_por_tipo(obtener_tabla_simbolos(), dest->tipo_clase);
+                Simbolo *cls_orig = buscar_clase_por_tipo(obtener_tabla_simbolos(), orig->tipo_clase);
+                if (!cls_dest || !cls_orig || !cls_dest->codigo_clase || !cls_orig->codigo_clase ||
+                    strcmp(cls_dest->codigo_clase, cls_orig->codigo_clase) != 0) {
+                    registrar_error(
+                        ETAPA_SEMANTICO,
+                        linea,
+                        "Asignación no permitida: el objeto '%s' (clase '%s') y el objeto '%s' (clase '%s') no poseen el mismo código de clase.",
+                        dest->nombre_original ? dest->nombre_original : dest->lexema,
+                        cls_dest && cls_dest->nombre_original ? cls_dest->nombre_original : dest->tipo_clase,
+                        orig->nombre_original ? orig->nombre_original : orig->lexema,
+                        cls_orig && cls_orig->nombre_original ? cls_orig->nombre_original : orig->tipo_clase
+                    );
+                }
+            }
         }
     }
 }
@@ -257,7 +490,7 @@ static void validar_compatibilidad_asignacion(Simbolo *dest, TipoDato tipo_expr,
 %token IF ELSE END_IF BEGIN END POUT RET CLASS FUNCTION INTEGER SINGLEF
 %token FROM TO BY REPEAT COMPTIME TOSF EXTENDS
 
-%type <tipo_dato> tipo_dato
+%type <tipo_dato> tipo_dato llamada_con_orden llamada_metodo_con_orden
 %type <cadena> operador_relacional
 %type <simbolo> constante_con_signo destino_asignacion
 %type <info_expr> expresion_aritmetica termino operando operando_base parametro_real
@@ -330,7 +563,7 @@ declaracion_variable:
                 USO_VARIABLE,
                 yylineno
             );
-            if (clase_actual_declaracion != NULL) {
+            if (clase_actual_declaracion != NULL && tope_fn_decl == fn_depth_en_clase) {
                 AtributoClase *at = calloc(1, sizeof(AtributoClase));
                 at->nombre = strdup(lista_vars_declaradas[i]->lexema);
                 at->tipo = $1;
@@ -368,6 +601,15 @@ lista_variables:
 declaracion_objeto:
     ID lista_variables
     {
+        Simbolo *cls = $1 ? buscar_identificador_semantico(obtener_tabla_simbolos(), $1->lexema) : NULL;
+        if (!cls || cls->uso != USO_CLASE) {
+            registrar_error(
+                ETAPA_SEMANTICO,
+                yylineno,
+                "La clase '%s' no está declarada o no es una clase válida.",
+                $1 ? $1->lexema : "?"
+            );
+        }
         for (int i = 0; i < cant_vars_declaradas; i++) {
             Simbolo *obj = declarar_identificador(
                 obtener_tabla_simbolos(),
@@ -377,7 +619,9 @@ declaracion_objeto:
                 USO_OBJETO,
                 yylineno
             );
-            if (obj && $1) {
+            if (obj && cls && cls->uso == USO_CLASE) {
+                obj->tipo_clase = strdup(cls->lexema);
+            } else if (obj && $1) {
                 obj->tipo_clase = strdup($1->lexema);
             }
         }
@@ -388,13 +632,35 @@ declaracion_objeto:
 declaracion_funcion:
     encabezado_funcion lista_parametros ')' bloque_declarativo bloque_ejecutable
     {
-        if (tope_fn_decl > 0) tope_fn_decl--;
+        if (tope_fn_decl > 0) {
+            tope_fn_decl--;
+            if (!pila_fn_tiene_ret[tope_fn_decl] && pila_fn_decl[tope_fn_decl] != NULL) {
+                Simbolo *fn_cerrada = pila_fn_decl[tope_fn_decl];
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    yylineno,
+                    "La función '%s' debe contener al menos una sentencia RET.",
+                    fn_cerrada->nombre_original ? fn_cerrada->nombre_original : fn_cerrada->lexema
+                );
+            }
+        }
         polaca_desapilar_actual();
         salir_ambito();
     }
   | encabezado_funcion_sin_kw lista_parametros ')' bloque_ejecutable
     {
-        if (tope_fn_decl > 0) tope_fn_decl--;
+        if (tope_fn_decl > 0) {
+            tope_fn_decl--;
+            if (!pila_fn_tiene_ret[tope_fn_decl] && pila_fn_decl[tope_fn_decl] != NULL) {
+                Simbolo *fn_cerrada = pila_fn_decl[tope_fn_decl];
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    yylineno,
+                    "La función '%s' debe contener al menos una sentencia RET.",
+                    fn_cerrada->nombre_original ? fn_cerrada->nombre_original : fn_cerrada->lexema
+                );
+            }
+        }
         polaca_desapilar_actual();
         salir_ambito();
     }
@@ -415,13 +681,16 @@ encabezado_funcion:
             USO_FUNCION,
             yylineno
         );
-        if (fn && tope_fn_decl < 32) {
-            pila_fn_decl[tope_fn_decl++] = fn;
+        if (fn) {
+            fn->tipo_retorno = $1;
+        }
+        if (tope_fn_decl < 32) {
+            pila_fn_decl[tope_fn_decl] = fn;
+            pila_fn_tiene_ret[tope_fn_decl] = false;
+            tope_fn_decl++;
         }
         entrar_ambito($3->lexema);
-        char *mangled = construir_mangled_name($3->lexema, obtener_ambito_actual());
-        Polaca *pf = crear_polaca(mangled);
-        free(mangled);
+        Polaca *pf = crear_polaca(fn ? fn->lexema : $3->lexema);
         polaca_apilar_actual(pf);
     }
 ;
@@ -437,13 +706,16 @@ encabezado_funcion_sin_kw:
             USO_FUNCION,
             yylineno
         );
-        if (fn && tope_fn_decl < 32) {
-            pila_fn_decl[tope_fn_decl++] = fn;
+        if (fn) {
+            fn->tipo_retorno = $1;
+        }
+        if (tope_fn_decl < 32) {
+            pila_fn_decl[tope_fn_decl] = fn;
+            pila_fn_tiene_ret[tope_fn_decl] = false;
+            tope_fn_decl++;
         }
         entrar_ambito($2->lexema);
-        char *mangled = construir_mangled_name($2->lexema, obtener_ambito_actual());
-        Polaca *pf = crear_polaca(mangled);
-        free(mangled);
+        Polaca *pf = crear_polaca(fn ? fn->lexema : $2->lexema);
         polaca_apilar_actual(pf);
     }
 ;
@@ -484,17 +756,14 @@ parametro:
     }
   | COMPTIME tipo_dato ID
     {
-        Simbolo *p_sym = declarar_identificador(
+        declarar_identificador(
             obtener_tabla_simbolos(),
             $3->lexema,
             ID,
             $2,
-            USO_VARIABLE_COMPTIME,
+            USO_PARAMETRO,
             yylineno
         );
-        if (p_sym != NULL) {
-            p_sym->valor_comptime_valido = true;
-        }
         if (tope_fn_decl > 0 && pila_fn_decl[tope_fn_decl - 1] != NULL) {
             Simbolo *fn = pila_fn_decl[tope_fn_decl - 1];
             ParametroFormal *pf = calloc(1, sizeof(ParametroFormal));
@@ -527,6 +796,7 @@ declaracion_clase:
             yylineno
         );
         clase_actual_declaracion = cls;
+        fn_depth_en_clase = tope_fn_decl;
         entrar_ambito($2->lexema);
     } codigo_clase encabezado_clase miembros_clase END
     {
@@ -536,7 +806,7 @@ declaracion_clase:
                 for (Simbolo *curr = ts->entradas[i]; curr != NULL; curr = curr->siguiente) {
                     if (curr->uso == USO_CLASE && curr != clase_actual_declaracion && curr->codigo_clase != NULL) {
                         if (strcmp(curr->codigo_clase, clase_actual_declaracion->codigo_clase) == 0) {
-                            if (!clases_tienen_misma_estructura(curr, clase_actual_declaracion)) {
+                            if (!clases_tienen_misma_estructura(ts, curr, clase_actual_declaracion)) {
                                 registrar_error(
                                     ETAPA_SEMANTICO,
                                     yylineno,
@@ -589,18 +859,7 @@ encabezado_clase:
     }
   | EXTENDS lista_clase BEGIN
     {
-        if (clase_actual_declaracion != NULL && cant_padres_declarados > 0) {
-            clase_actual_declaracion->clases_padre = malloc(cant_padres_declarados * sizeof(char *));
-            clase_actual_declaracion->cant_padres = cant_padres_declarados;
-            for (int p = 0; p < cant_padres_declarados; p++) {
-                clase_actual_declaracion->clases_padre[p] = lista_padres_declarados[p];
-                Simbolo *padre = buscar_identificador_semantico(obtener_tabla_simbolos(), lista_padres_declarados[p]);
-                if (!padre || padre->uso != USO_CLASE) {
-                    registrar_error(ETAPA_SEMANTICO, yylineno, "La clase base '%s' no está declarada o no es una clase válida.", lista_padres_declarados[p]);
-                }
-            }
-        }
-        cant_padres_declarados = 0;
+        registrar_padres_clase(clase_actual_declaracion, yylineno);
     }
   | EXTENDS BEGIN
     { yyerror("Error: Ausencia de nombre o lista de clases después de extends."); yyerrok; }
@@ -620,18 +879,7 @@ miembro:
 sentencia_extends:
     EXTENDS lista_clase
     {
-        if (clase_actual_declaracion != NULL && cant_padres_declarados > 0) {
-            clase_actual_declaracion->clases_padre = malloc(cant_padres_declarados * sizeof(char *));
-            clase_actual_declaracion->cant_padres = cant_padres_declarados;
-            for (int p = 0; p < cant_padres_declarados; p++) {
-                clase_actual_declaracion->clases_padre[p] = lista_padres_declarados[p];
-                Simbolo *padre = buscar_identificador_semantico(obtener_tabla_simbolos(), lista_padres_declarados[p]);
-                if (!padre || padre->uso != USO_CLASE) {
-                    registrar_error(ETAPA_SEMANTICO, yylineno, "La clase base '%s' no está declarada o no es una clase válida.", lista_padres_declarados[p]);
-                }
-            }
-        }
-        cant_padres_declarados = 0;
+        registrar_padres_clase(clase_actual_declaracion, yylineno);
     }
 ;
 
@@ -661,10 +909,43 @@ sentencia:
 sentencia_retorno:
     RET '(' expresion_aritmetica ')'
     {
+        if (tope_fn_decl == 0) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "La sentencia RET solo puede utilizarse dentro de una función.");
+        } else {
+            pila_fn_tiene_ret[tope_fn_decl - 1] = true;
+            Simbolo *fn = pila_fn_decl[tope_fn_decl - 1];
+            TipoDato esperado = fn ? ((fn->tipo_retorno != TIPO_NO_ASIGNADO) ? fn->tipo_retorno : fn->tipo) : TIPO_NO_ASIGNADO;
+            if (esperado != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && esperado != $3.tipo) {
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    yylineno,
+                    "Incompatibilidad de tipos en RET: la función '%s' espera '%s' pero se retornó '%s'.",
+                    fn->nombre_original ? fn->nombre_original : fn->lexema,
+                    tipo_dato_a_string(esperado),
+                    tipo_dato_a_string($3.tipo)
+                );
+            }
+        }
         polaca_emitir_operador("RET", yylineno);
     }
   | RET '(' ')'
     {
+        if (tope_fn_decl == 0) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "La sentencia RET solo puede utilizarse dentro de una función.");
+        } else {
+            pila_fn_tiene_ret[tope_fn_decl - 1] = true;
+            Simbolo *fn = pila_fn_decl[tope_fn_decl - 1];
+            TipoDato esperado = fn ? ((fn->tipo_retorno != TIPO_NO_ASIGNADO) ? fn->tipo_retorno : fn->tipo) : TIPO_NO_ASIGNADO;
+            if (esperado != TIPO_VOID && esperado != TIPO_NO_ASIGNADO) {
+                registrar_error(
+                    ETAPA_SEMANTICO,
+                    yylineno,
+                    "La función '%s' debe retornar un valor de tipo '%s'.",
+                    fn->nombre_original ? fn->nombre_original : fn->lexema,
+                    tipo_dato_a_string(esperado)
+                );
+            }
+        }
         polaca_emitir_operador("RET", yylineno);
     }
 ;
@@ -674,31 +955,7 @@ asignacion:
     {
         Simbolo *dest = $1;
         if (dest != NULL) {
-            validar_compatibilidad_asignacion(dest, $3.tipo, $3.es_comptime, $3.val_int, $3.val_float, yylineno);
-
-            if (dest->uso == USO_OBJETO) {
-                Simbolo *orig = $3.simbolo_ref;
-                if (orig != NULL && orig->uso == USO_OBJETO) {
-                    if (dest->tipo_clase && orig->tipo_clase) {
-                        if (strcmp(dest->tipo_clase, orig->tipo_clase) != 0) {
-                            Simbolo *cls_dest = buscar_identificador_semantico(obtener_tabla_simbolos(), dest->tipo_clase);
-                            Simbolo *cls_orig = buscar_identificador_semantico(obtener_tabla_simbolos(), orig->tipo_clase);
-                            if (!cls_dest || !cls_orig || !cls_dest->codigo_clase || !cls_orig->codigo_clase ||
-                                strcmp(cls_dest->codigo_clase, cls_orig->codigo_clase) != 0) {
-                                registrar_error(
-                                    ETAPA_SEMANTICO,
-                                    yylineno,
-                                    "Asignación no permitida: el objeto '%s' (clase '%s') y el objeto '%s' (clase '%s') no poseen el mismo código de clase.",
-                                    dest->nombre_original ? dest->nombre_original : dest->lexema,
-                                    dest->tipo_clase,
-                                    orig->nombre_original ? orig->nombre_original : orig->lexema,
-                                    orig->tipo_clase
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            validar_asignacion_completa(dest, $3, yylineno);
         }
         polaca_emitir_operador(":=", yylineno);
     }
@@ -713,34 +970,27 @@ destino_asignacion:
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", $1->lexema);
             s = $1;
+        } else if (s->uso == USO_FUNCION || s->uso == USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede asignar a '%s' porque no es una variable u objeto.", $1->lexema);
         }
         polaca_emitir_simbolo(s, yylineno);
         $$ = s;
     }
   | ID '.' ID
     {
+        registrar_error(
+            ETAPA_SEMANTICO,
+            yylineno,
+            "El acceso a atributos por nombre ('%s.%s') no está permitido (Tema 29); utilice acceso posicional '%s[indice]'.",
+            $1->lexema,
+            $3->lexema,
+            $1->lexema
+        );
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), $1->lexema);
         if (s == NULL) {
-            registrar_error(ETAPA_SEMANTICO, yylineno, "Objeto '%s' no declarado o fuera de alcance.", $1->lexema);
             s = $1;
         }
-        polaca_emitir_simbolo(s, yylineno);
-        polaca_emitir_operador($3->lexema, yylineno);
-        polaca_emitir_operador(".", yylineno);
-
-        Simbolo *res_sym = s;
-        if (s && s->uso == USO_OBJETO && s->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), s->tipo_clase);
-            if (cls) {
-                ResultadoBusquedaMiembro res_m;
-                if (resolver_miembro_herencia(obtener_tabla_simbolos(), cls, $3->lexema, yylineno, &res_m)) {
-                    res_sym = calloc(1, sizeof(Simbolo));
-                    *res_sym = *s;
-                    res_sym->tipo = res_m.tipo;
-                }
-            }
-        }
-        $$ = res_sym;
+        $$ = s;
     }
   | ID '[' expresion_aritmetica ']'
     {
@@ -748,37 +998,68 @@ destino_asignacion:
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", $1->lexema);
             s = $1;
+        } else if (s->uso != USO_OBJETO) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "El identificador '%s' no es un objeto válido para acceso posicional.", $1->lexema);
         }
         polaca_emitir_simbolo(s, yylineno);
         polaca_emitir_operador("[]", yylineno);
 
         Simbolo *res_sym = s;
         if (s && s->uso == USO_OBJETO && s->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), s->tipo_clase);
+            Simbolo *cls = buscar_clase_por_tipo(obtener_tabla_simbolos(), s->tipo_clase);
             if (cls) {
                 if ($3.tipo != TIPO_INTEGER && $3.tipo != TIPO_NO_ASIGNADO) {
                     registrar_error(ETAPA_SEMANTICO, yylineno, "El índice de acceso posicional del objeto '%s' debe ser INTEGER.", $1->lexema);
-                } else if ($3.es_comptime) {
-                    long idx = $3.val_int;
-                    if (idx < 0 || idx >= cls->cant_atributos) {
+                } else {
+                    AtributoClase *attrs[64];
+                    int n_attrs = recolectar_atributos_jerarquia(obtener_tabla_simbolos(), cls, attrs, 64);
+                    if (n_attrs == 0) {
                         registrar_error(
                             ETAPA_SEMANTICO,
                             yylineno,
-                            "Índice de atributo %ld fuera de rango [0..%d] en objeto '%s' (clase '%s').",
-                            idx,
-                            cls->cant_atributos > 0 ? cls->cant_atributos - 1 : 0,
-                            s->nombre_original ? s->nombre_original : s->lexema,
-                            s->tipo_clase
+                            "La clase '%s' no posee atributos para acceso posicional.",
+                            cls->nombre_original ? cls->nombre_original : s->tipo_clase
                         );
-                    } else {
-                        AtributoClase *at = cls->atributos;
-                        for (long a = 0; a < idx && at != NULL; a++) {
-                            at = at->siguiente;
-                        }
-                        if (at != NULL) {
+                    } else if ($3.es_comptime) {
+                        long idx = $3.val_int;
+                        if (idx < 0 || idx >= n_attrs) {
+                            registrar_error(
+                                ETAPA_SEMANTICO,
+                                yylineno,
+                                "Índice de atributo %ld fuera de rango [0..%d] en objeto '%s' (clase '%s').",
+                                idx,
+                                n_attrs - 1,
+                                s->nombre_original ? s->nombre_original : s->lexema,
+                                cls->nombre_original ? cls->nombre_original : s->tipo_clase
+                            );
+                        } else {
                             res_sym = calloc(1, sizeof(Simbolo));
                             *res_sym = *s;
-                            res_sym->tipo = at->tipo;
+                            res_sym->tipo = attrs[idx]->tipo;
+                            res_sym->uso = USO_VARIABLE;
+                        }
+                    } else {
+                        TipoDato tipo_comun = attrs[0]->tipo;
+                        bool homogeneo = true;
+                        for (int a = 1; a < n_attrs; a++) {
+                            if (attrs[a]->tipo != tipo_comun) {
+                                homogeneo = false;
+                                break;
+                            }
+                        }
+                        if (!homogeneo) {
+                            registrar_error(
+                                ETAPA_SEMANTICO,
+                                yylineno,
+                                "Acceso posicional dinámico en objeto '%s' requiere que los atributos de la clase '%s' tengan el mismo tipo (o use un índice constante/COMPTIME).",
+                                s->nombre_original ? s->nombre_original : s->lexema,
+                                cls->nombre_original ? cls->nombre_original : s->tipo_clase
+                            );
+                        } else {
+                            res_sym = calloc(1, sizeof(Simbolo));
+                            *res_sym = *s;
+                            res_sym->tipo = tipo_comun;
+                            res_sym->uso = USO_VARIABLE;
                         }
                     }
                 }
@@ -791,6 +1072,9 @@ destino_asignacion:
 impresion:
     POUT '(' expresion_aritmetica ')'
     {
+        if ($3.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede imprimir directamente un objeto con POUT.");
+        }
         polaca_emitir_operador("POUT", yylineno);
     }
   | POUT '(' MULT_STRING ')'
@@ -810,7 +1094,9 @@ expresion_aritmetica:
         polaca_emitir_operador("+", yylineno);
         $$.simbolo_ref = NULL;
         $$.tipo = ($1.tipo == TIPO_SINGLEF || $3.tipo == TIPO_SINGLEF) ? TIPO_SINGLEF : TIPO_INTEGER;
-        if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
+        if ($1.tipo == TIPO_CLASE || $3.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten operaciones aritméticas sobre objetos.");
+        } else if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -837,7 +1123,9 @@ expresion_aritmetica:
         polaca_emitir_operador("-", yylineno);
         $$.simbolo_ref = NULL;
         $$.tipo = ($1.tipo == TIPO_SINGLEF || $3.tipo == TIPO_SINGLEF) ? TIPO_SINGLEF : TIPO_INTEGER;
-        if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
+        if ($1.tipo == TIPO_CLASE || $3.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten operaciones aritméticas sobre objetos.");
+        } else if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -875,7 +1163,9 @@ termino:
         polaca_emitir_operador("*", yylineno);
         $$.simbolo_ref = NULL;
         $$.tipo = ($1.tipo == TIPO_SINGLEF || $3.tipo == TIPO_SINGLEF) ? TIPO_SINGLEF : TIPO_INTEGER;
-        if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
+        if ($1.tipo == TIPO_CLASE || $3.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten operaciones aritméticas sobre objetos.");
+        } else if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -902,7 +1192,9 @@ termino:
         polaca_emitir_operador("/", yylineno);
         $$.simbolo_ref = NULL;
         $$.tipo = ($1.tipo == TIPO_SINGLEF || $3.tipo == TIPO_SINGLEF) ? TIPO_SINGLEF : TIPO_INTEGER;
-        if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
+        if ($1.tipo == TIPO_CLASE || $3.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten operaciones aritméticas sobre objetos.");
+        } else if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -949,14 +1241,16 @@ operando:
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", $1->lexema);
             s = $1;
+        } else if (s->uso == USO_FUNCION || s->uso == USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede asignar a '%s' porque no es una variable u objeto.", $1->lexema);
         }
         polaca_emitir_simbolo(s, yylineno);
     } expresion_aritmetica ')'
     {
         polaca_emitir_operador(":=", yylineno);
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), $1->lexema);
-        polaca_emitir_simbolo(s ? s : $1, yylineno);
-        validar_compatibilidad_asignacion(s, $5.tipo, $5.es_comptime, $5.val_int, $5.val_float, yylineno);
+        validar_asignacion_completa(s, $5, yylineno);
+        emitir_valor_comptime_o_simbolo(s ? s : $1, yylineno);
         $$.es_comptime = false;
         $$.simbolo_ref = s;
         $$.tipo = s ? s->tipo : $5.tipo;
@@ -970,6 +1264,8 @@ operando_base:
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", $1->lexema);
             s = $1;
+        } else if (s->uso == USO_FUNCION || s->uso == USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede utilizar '%s' como operando porque no es una variable u objeto.", $1->lexema);
         }
         $$.simbolo_ref = s;
         $$.tipo = s ? s->tipo : TIPO_NO_ASIGNADO;
@@ -982,24 +1278,7 @@ operando_base:
                 $$.es_comptime = true;
                 $$.val_int = s->valor_int;
                 $$.val_float = s->valor_float;
-                char buf_cte[64];
-                if (s->tipo == TIPO_SINGLEF) {
-                    snprintf(buf_cte, sizeof(buf_cte), "%g", s->valor_float);
-                    Simbolo *c_sym = insertar_simbolo(obtener_tabla_simbolos(), buf_cte, CTE_FLOAT);
-                    if (c_sym) {
-                        c_sym->tipo = TIPO_SINGLEF;
-                        c_sym->uso = USO_CONSTANTE;
-                    }
-                    polaca_emitir_simbolo(c_sym ? c_sym : s, yylineno);
-                } else {
-                    snprintf(buf_cte, sizeof(buf_cte), "%ld$i", s->valor_int);
-                    Simbolo *c_sym = insertar_simbolo(obtener_tabla_simbolos(), buf_cte, CTE);
-                    if (c_sym) {
-                        c_sym->tipo = TIPO_INTEGER;
-                        c_sym->uso = USO_CONSTANTE;
-                    }
-                    polaca_emitir_simbolo(c_sym ? c_sym : s, yylineno);
-                }
+                emitir_valor_comptime_o_simbolo(s, yylineno);
             }
         } else {
             $$.es_comptime = false;
@@ -1008,27 +1287,17 @@ operando_base:
     }
   | ID '.' ID
     {
-        Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), $1->lexema);
-        if (s == NULL) {
-            registrar_error(ETAPA_SEMANTICO, yylineno, "Objeto '%s' no declarado o fuera de alcance.", $1->lexema);
-            s = $1;
-        }
-        polaca_emitir_simbolo(s, yylineno);
-        polaca_emitir_operador($3->lexema, yylineno);
-        polaca_emitir_operador(".", yylineno);
+        registrar_error(
+            ETAPA_SEMANTICO,
+            yylineno,
+            "El acceso a atributos por nombre ('%s.%s') no está permitido (Tema 29); utilice acceso posicional '%s[indice]'.",
+            $1->lexema,
+            $3->lexema,
+            $1->lexema
+        );
         $$.es_comptime = false;
-        $$.simbolo_ref = s;
+        $$.simbolo_ref = NULL;
         $$.tipo = TIPO_NO_ASIGNADO;
-
-        if (s && s->uso == USO_OBJETO && s->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), s->tipo_clase);
-            if (cls) {
-                ResultadoBusquedaMiembro res_m;
-                if (resolver_miembro_herencia(obtener_tabla_simbolos(), cls, $3->lexema, yylineno, &res_m)) {
-                    $$.tipo = res_m.tipo;
-                }
-            }
-        }
     }
   | ID '[' expresion_aritmetica ']'
     {
@@ -1036,37 +1305,64 @@ operando_base:
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", $1->lexema);
             s = $1;
+        } else if (s->uso != USO_OBJETO) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "El identificador '%s' no es un objeto válido para acceso posicional.", $1->lexema);
         }
         polaca_emitir_simbolo(s ? s : $1, yylineno);
         polaca_emitir_operador("[]", yylineno);
         $$.es_comptime = false;
         $$.simbolo_ref = s;
-        $$.tipo = s ? s->tipo : TIPO_NO_ASIGNADO;
+        $$.tipo = TIPO_NO_ASIGNADO;
 
         if (s && s->uso == USO_OBJETO && s->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), s->tipo_clase);
+            Simbolo *cls = buscar_clase_por_tipo(obtener_tabla_simbolos(), s->tipo_clase);
             if (cls) {
                 if ($3.tipo != TIPO_INTEGER && $3.tipo != TIPO_NO_ASIGNADO) {
                     registrar_error(ETAPA_SEMANTICO, yylineno, "El índice de acceso posicional del objeto '%s' debe ser INTEGER.", $1->lexema);
-                } else if ($3.es_comptime) {
-                    long idx = $3.val_int;
-                    if (idx < 0 || idx >= cls->cant_atributos) {
+                } else {
+                    AtributoClase *attrs[64];
+                    int n_attrs = recolectar_atributos_jerarquia(obtener_tabla_simbolos(), cls, attrs, 64);
+                    if (n_attrs == 0) {
                         registrar_error(
                             ETAPA_SEMANTICO,
                             yylineno,
-                            "Índice de atributo %ld fuera de rango [0..%d] en objeto '%s' (clase '%s').",
-                            idx,
-                            cls->cant_atributos > 0 ? cls->cant_atributos - 1 : 0,
-                            s->nombre_original ? s->nombre_original : s->lexema,
-                            s->tipo_clase
+                            "La clase '%s' no posee atributos para acceso posicional.",
+                            cls->nombre_original ? cls->nombre_original : s->tipo_clase
                         );
-                    } else {
-                        AtributoClase *at = cls->atributos;
-                        for (long a = 0; a < idx && at != NULL; a++) {
-                            at = at->siguiente;
+                    } else if ($3.es_comptime) {
+                        long idx = $3.val_int;
+                        if (idx < 0 || idx >= n_attrs) {
+                            registrar_error(
+                                ETAPA_SEMANTICO,
+                                yylineno,
+                                "Índice de atributo %ld fuera de rango [0..%d] en objeto '%s' (clase '%s').",
+                                idx,
+                                n_attrs - 1,
+                                s->nombre_original ? s->nombre_original : s->lexema,
+                                cls->nombre_original ? cls->nombre_original : s->tipo_clase
+                            );
+                        } else {
+                            $$.tipo = attrs[idx]->tipo;
                         }
-                        if (at != NULL) {
-                            $$.tipo = at->tipo;
+                    } else {
+                        TipoDato tipo_comun = attrs[0]->tipo;
+                        bool homogeneo = true;
+                        for (int a = 1; a < n_attrs; a++) {
+                            if (attrs[a]->tipo != tipo_comun) {
+                                homogeneo = false;
+                                break;
+                            }
+                        }
+                        if (!homogeneo) {
+                            registrar_error(
+                                ETAPA_SEMANTICO,
+                                yylineno,
+                                "Acceso posicional dinámico en objeto '%s' requiere que los atributos de la clase '%s' tengan el mismo tipo (o use un índice constante/COMPTIME).",
+                                s->nombre_original ? s->nombre_original : s->lexema,
+                                cls->nombre_original ? cls->nombre_original : s->tipo_clase
+                            );
+                        } else {
+                            $$.tipo = tipo_comun;
                         }
                     }
                 }
@@ -1077,13 +1373,13 @@ operando_base:
     {
         $$.es_comptime = false;
         $$.simbolo_ref = NULL;
-        $$.tipo = TIPO_NO_ASIGNADO;
+        $$.tipo = $1;
     }
   | llamada_metodo_con_orden
     {
         $$.es_comptime = false;
         $$.simbolo_ref = NULL;
-        $$.tipo = TIPO_NO_ASIGNADO;
+        $$.tipo = $1;
     }
   | TOSF '(' expresion_aritmetica ')'
     {
@@ -1105,7 +1401,7 @@ operando_base:
                 $$.val_int = parsear_valor_entero($1->lexema);
                 $$.val_float = (double)$$.val_int;
             } else {
-                $$.val_float = atof($1->lexema);
+                $$.val_float = parsear_valor_float($1->lexema);
                 $$.val_int = (long)$$.val_float;
             }
         } else {
@@ -1119,10 +1415,10 @@ operando_base:
 llamada_con_orden:
     llamada_encabezado parametros_reales ')' orden_evaluacion
     {
-        finalizar_invocacion_con_orden();
+        $$ = finalizar_invocacion_con_orden();
     }
   | llamada_encabezado parametros_reales ')'
-    { yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; }
+    { yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; $$ = TIPO_NO_ASIGNADO; }
 ;
 
 llamada_encabezado:
@@ -1135,26 +1431,40 @@ llamada_encabezado:
 llamada_metodo_con_orden:
     llamada_metodo_encabezado parametros_reales ')' orden_evaluacion
     {
-        finalizar_invocacion_con_orden();
+        $$ = finalizar_invocacion_con_orden();
     }
   | llamada_metodo_encabezado parametros_reales ')'
-    { yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; }
+    { yyerror("Error: Falta el orden de evaluación de parámetros entre '[' y ']'."); yyerrok; $$ = TIPO_NO_ASIGNADO; }
 ;
 
 llamada_metodo_encabezado:
     ID '.' ID '('
     {
+        Simbolo *metodo_sym = NULL;
+        Simbolo *cls_metodo = NULL;
+        bool error_reportado = false;
         Simbolo *obj = buscar_identificador_semantico(obtener_tabla_simbolos(), $1->lexema);
         if (!obj || obj->uso != USO_OBJETO) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "El identificador '%s' no es un objeto válido.", $1->lexema);
+            error_reportado = true;
         } else if (obj->tipo_clase) {
-            Simbolo *cls = buscar_identificador_semantico(obtener_tabla_simbolos(), obj->tipo_clase);
+            Simbolo *cls = buscar_clase_por_tipo(obtener_tabla_simbolos(), obj->tipo_clase);
             if (cls) {
                 ResultadoBusquedaMiembro res_m;
-                resolver_miembro_herencia(obtener_tabla_simbolos(), cls, $3->lexema, yylineno, &res_m);
+                if (resolver_miembro_herencia(obtener_tabla_simbolos(), cls, $3->lexema, yylineno, &res_m)) {
+                    if (res_m.uso == USO_FUNCION) {
+                        metodo_sym = res_m.simbolo_metodo;
+                        cls_metodo = res_m.simbolo_clase_origen;
+                    } else {
+                        registrar_error(ETAPA_SEMANTICO, yylineno, "El miembro '%s' de la clase '%s' no es un método invocable.", $3->lexema, cls->nombre_original ? cls->nombre_original : obj->tipo_clase);
+                        error_reportado = true;
+                    }
+                } else {
+                    error_reportado = true;
+                }
             }
         }
-        iniciar_invocacion($3->lexema, yylineno);
+        iniciar_invocacion_simbolo(metodo_sym, (obj && obj->uso == USO_OBJETO) ? obj : NULL, cls_metodo, error_reportado, $3->lexema, yylineno);
     }
 ;
 
@@ -1222,14 +1532,16 @@ parametro_real:
         if (s == NULL) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable o identificador '%s' no declarado o fuera de alcance.", $1->lexema);
             s = $1;
+        } else if (s->uso == USO_FUNCION || s->uso == USO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se puede asignar a '%s' porque no es una variable u objeto.", $1->lexema);
         }
         polaca_emitir_simbolo(s, yylineno);
     } expresion_aritmetica
     {
         polaca_emitir_operador(":=", yylineno);
         Simbolo *s = buscar_identificador_semantico(obtener_tabla_simbolos(), $1->lexema);
-        polaca_emitir_simbolo(s ? s : $1, yylineno);
-        validar_compatibilidad_asignacion(s, $4.tipo, $4.es_comptime, $4.val_int, $4.val_float, yylineno);
+        validar_asignacion_completa(s, $4, yylineno);
+        emitir_valor_comptime_o_simbolo(s ? s : $1, yylineno);
         $$.es_comptime = false;
         $$.tipo = $4.tipo;
         $$.simbolo_ref = s;
@@ -1246,6 +1558,9 @@ constante_invalida:
 constante_con_signo:
     CTE
     {
+        if ($1 != NULL && parsear_valor_entero($1->lexema) > 32767) {
+            registrar_error(ETAPA_LEXICO, yylineno, "Constante entera positiva '%s' fuera del rango de 16 bits con signo [-32768..32767].", $1->lexema);
+        }
         $$ = $1;
     }
   | CTE_FLOAT
@@ -1254,6 +1569,9 @@ constante_con_signo:
     }
   | '+' CTE
     {
+        if ($2 != NULL && parsear_valor_entero($2->lexema) > 32767) {
+            registrar_error(ETAPA_LEXICO, yylineno, "Constante entera positiva '+%s' fuera del rango de 16 bits con signo [-32768..32767].", $2->lexema);
+        }
         $$ = $2;
     }
   | '+' CTE_FLOAT
@@ -1295,8 +1613,11 @@ if_sentencia:
 if_encabezado:
     IF '(' condicion ')'
     {
-        if (tope_condicion < 32) {
-            pila_condicion_comptime[tope_condicion++] = ultima_condicion_comptime;
+        if (tope_if_comptime < 32) {
+            pila_if_comptime[tope_if_comptime].es_comptime = ultima_condicion_comptime;
+            pila_if_comptime[tope_if_comptime].valor_cond = ultima_condicion_valor;
+            pila_if_comptime[tope_if_comptime].en_else = false;
+            tope_if_comptime++;
         }
         if (!ultima_condicion_comptime) {
             anidamiento_control_no_comptime++;
@@ -1310,8 +1631,8 @@ if_encabezado:
 fin_if:
     else_encabezado bloque_if END_IF
     {
-        if (tope_condicion > 0) {
-            bool c_comp = pila_condicion_comptime[--tope_condicion];
+        if (tope_if_comptime > 0) {
+            bool c_comp = pila_if_comptime[--tope_if_comptime].es_comptime;
             if (!c_comp) {
                 anidamiento_control_no_comptime--;
             }
@@ -1321,8 +1642,8 @@ fin_if:
     }
   | END_IF
     {
-        if (tope_condicion > 0) {
-            bool c_comp = pila_condicion_comptime[--tope_condicion];
+        if (tope_if_comptime > 0) {
+            bool c_comp = pila_if_comptime[--tope_if_comptime].es_comptime;
             if (!c_comp) {
                 anidamiento_control_no_comptime--;
             }
@@ -1335,6 +1656,9 @@ fin_if:
 else_encabezado:
     ELSE
     {
+        if (tope_if_comptime > 0) {
+            pila_if_comptime[tope_if_comptime - 1].en_else = true;
+        }
         int celda_bi = polaca_emitir_celda_vacia(yylineno);
         polaca_emitir_operador("BI", yylineno);
         int celda_bf = polaca_desapilar_salto();
@@ -1353,18 +1677,25 @@ iteracion:
     {
         if (tope_from > 0) {
             ContextoFrom ctx = pila_from[--tope_from];
+            if (anidamiento_control_no_comptime > 0) {
+                anidamiento_control_no_comptime--;
+            }
 
-            polaca_emitir_simbolo(ctx.id_control, yylineno);
-            polaca_emitir_simbolo(ctx.id_control, yylineno);
-            polaca_emitir_simbolo(ctx.cte3_sym, yylineno);
-            polaca_emitir_operador(ctx.ascendente ? "+" : "-", yylineno);
-            polaca_emitir_operador(":=", yylineno);
+            if (!ctx.es_condicional) {
+                polaca_emitir_simbolo(ctx.id_control, yylineno);
+                polaca_emitir_simbolo(ctx.id_control, yylineno);
+                polaca_emitir_simbolo(ctx.cte3_sym, yylineno);
+                polaca_emitir_operador(ctx.ascendente ? "+" : "-", yylineno);
+                polaca_emitir_operador(":=", yylineno);
+            }
 
             int celda_bi = polaca_emitir_celda_vacia(yylineno);
             polaca_poner_destino(celda_bi, ctx.pos_inicio_prueba);
             polaca_emitir_operador("BI", yylineno);
 
-            polaca_poner_destino(ctx.celda_bf, polaca_posicion_actual());
+            if (ctx.celda_bf >= 0) {
+                polaca_poner_destino(ctx.celda_bf, polaca_posicion_actual());
+            }
         }
     }
 ;
@@ -1374,6 +1705,20 @@ asignador_from:
   | '='
 ;
 
+from_cond_inicio:
+    FROM '('
+    {
+        anidamiento_control_no_comptime++;
+        if (tope_from < 32) {
+            pila_from[tope_from].es_condicional = true;
+            pila_from[tope_from].id_control = NULL;
+            pila_from[tope_from].pos_inicio_prueba = polaca_posicion_actual();
+            pila_from[tope_from].celda_bf = -1;
+            tope_from++;
+        }
+    }
+;
+
 encabezado_iteracion:
     FROM ID asignador_from constante_con_signo TO constante_con_signo BY constante_con_signo
     {
@@ -1381,6 +1726,10 @@ encabezado_iteracion:
         if (!id_sym) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "Variable de control '%s' no declarada o fuera de alcance.", $2->lexema);
             id_sym = $2;
+        } else if (id_sym->uso == USO_VARIABLE_COMPTIME) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "La variable COMPTIME '%s' no puede utilizarse como variable de control del ciclo FROM.", $2->lexema);
+        } else if (id_sym->uso != USO_VARIABLE && id_sym->uso != USO_PARAMETRO) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "El identificador '%s' no es una variable válida para controlar el ciclo FROM.", $2->lexema);
         } else if (id_sym->tipo != TIPO_INTEGER) {
             registrar_error(ETAPA_SEMANTICO, yylineno, "La variable de control '%s' del ciclo FROM debe ser de tipo INTEGER.", $2->lexema);
         }
@@ -1403,6 +1752,10 @@ encabezado_iteracion:
         long v2 = c2 ? parsear_valor_entero(c2->lexema) : 0;
         long v3 = c3 ? parsear_valor_entero(c3->lexema) : 1;
 
+        if (c3 && c3->tipo == TIPO_INTEGER && v3 <= 0) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "La constante de paso (BY) del ciclo FROM debe ser un entero positivo mayor que 0.");
+        }
+
         bool asc = (v1 <= v2);
 
         polaca_emitir_simbolo(id_sym, yylineno);
@@ -1418,7 +1771,9 @@ encabezado_iteracion:
         int celda_bf = polaca_emitir_celda_vacia(yylineno);
         polaca_emitir_operador("BF", yylineno);
 
+        anidamiento_control_no_comptime++;
         if (tope_from < 32) {
+            pila_from[tope_from].es_condicional = false;
             pila_from[tope_from].id_control = id_sym;
             pila_from[tope_from].cte1_val = v1;
             pila_from[tope_from].cte2_val = v2;
@@ -1432,15 +1787,22 @@ encabezado_iteracion:
             tope_from++;
         }
     }
-  | FROM '(' condicion ')'
+  | from_cond_inicio condicion ')'
+    {
+        int celda_bf = polaca_emitir_celda_vacia(yylineno);
+        polaca_emitir_operador("BF", yylineno);
+        if (tope_from > 0) {
+            pila_from[tope_from - 1].celda_bf = celda_bf;
+        }
+    }
   | FROM asignador_from constante_con_signo TO constante_con_signo BY constante_con_signo
     { yyerror("Error: Falta identificador (ID) en el encabezado."); yyerrok; }
   | FROM ID asignador_from constante_con_signo constante_con_signo
     { yyerror("Error: Falta 'TO' en el encabezado de la iteración."); yyerrok; }
   | FROM condicion ')'
     { yyerror("Error: Falta '(' en la condición de la iteración."); yyerrok; }
-  | FROM '(' condicion
-    { yyerror("Error: Falta ')' en la condición de la iteración."); yyerrok; }
+  | from_cond_inicio condicion
+    { if (tope_from > 0) tope_from--; if (anidamiento_control_no_comptime > 0) anidamiento_control_no_comptime--; yyerror("Error: Falta ')' en la condición de la iteración."); yyerrok; }
   | FROM ID asignador_from TO
     { yyerror("Error: Falta CTE en el encabezado."); yyerrok; }
 ;
@@ -1458,7 +1820,20 @@ condicion:
     expresion_aritmetica operador_relacional expresion_aritmetica
     {
         ultima_condicion_comptime = ($1.es_comptime && $3.es_comptime);
-        if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
+        ultima_condicion_valor = true;
+        if (ultima_condicion_comptime) {
+            double v1 = ($1.tipo == TIPO_SINGLEF) ? $1.val_float : (double)$1.val_int;
+            double v2 = ($3.tipo == TIPO_SINGLEF) ? $3.val_float : (double)$3.val_int;
+            if (strcmp($2, "<") == 0) ultima_condicion_valor = (v1 < v2);
+            else if (strcmp($2, ">") == 0) ultima_condicion_valor = (v1 > v2);
+            else if (strcmp($2, "<=") == 0) ultima_condicion_valor = (v1 <= v2);
+            else if (strcmp($2, ">=") == 0) ultima_condicion_valor = (v1 >= v2);
+            else if (strcmp($2, "==") == 0) ultima_condicion_valor = (v1 == v2);
+            else if (strcmp($2, "!=") == 0) ultima_condicion_valor = (v1 != v2);
+        }
+        if ($1.tipo == TIPO_CLASE || $3.tipo == TIPO_CLASE) {
+            registrar_error(ETAPA_SEMANTICO, yylineno, "No se permiten comparaciones relacionales sobre objetos.");
+        } else if ($1.tipo != TIPO_NO_ASIGNADO && $3.tipo != TIPO_NO_ASIGNADO && $1.tipo != $3.tipo) {
             registrar_error(
                 ETAPA_SEMANTICO,
                 yylineno,
@@ -1481,6 +1856,31 @@ operador_relacional:
 ;
 
 %%
+
+static void emitir_valor_comptime_o_simbolo(Simbolo *s, int linea) {
+    if (s != NULL && s->uso == USO_VARIABLE_COMPTIME && s->valor_comptime_valido) {
+        char buf_cte[64];
+        if (s->tipo == TIPO_SINGLEF) {
+            snprintf(buf_cte, sizeof(buf_cte), "%g", s->valor_float);
+            Simbolo *c_sym = insertar_simbolo(obtener_tabla_simbolos(), buf_cte, CTE_FLOAT);
+            if (c_sym) {
+                c_sym->tipo = TIPO_SINGLEF;
+                c_sym->uso = USO_CONSTANTE;
+            }
+            polaca_emitir_simbolo(c_sym ? c_sym : s, linea);
+        } else {
+            snprintf(buf_cte, sizeof(buf_cte), "%ld$i", s->valor_int);
+            Simbolo *c_sym = insertar_simbolo(obtener_tabla_simbolos(), buf_cte, CTE);
+            if (c_sym) {
+                c_sym->tipo = TIPO_INTEGER;
+                c_sym->uso = USO_CONSTANTE;
+            }
+            polaca_emitir_simbolo(c_sym ? c_sym : s, linea);
+        }
+    } else {
+        polaca_emitir_simbolo(s, linea);
+    }
+}
 
 void yyerror(const char *s) {
     if (strncmp(s, "syntax error", 12) == 0) {

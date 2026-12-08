@@ -10,6 +10,8 @@ INTEGER FUNCTION f1 (INTEGER x, SINGLEF y)
 
     x2 := x1;
 
+    ret (x2);
+
   end;
 
 begin

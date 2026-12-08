@@ -349,16 +349,96 @@ void imprimir_tabla(TablaSimbolos *tabla) {
     printf("========================================================================================\n\n");
 }
 
-bool clases_tienen_misma_estructura(Simbolo *c1, Simbolo *c2) {
-    if (!c1 || !c2) return false;
-    if (c1->cant_atributos != c2->cant_atributos) return false;
+Simbolo *buscar_clase_por_tipo(TablaSimbolos *ts, const char *tipo_clase) {
+    if (!ts || !tipo_clase) return NULL;
+    Simbolo *cls = buscar_simbolo(ts, tipo_clase);
+    if (cls && cls->uso == USO_CLASE) return cls;
+    cls = buscar_identificador_semantico(ts, tipo_clase);
+    if (cls && cls->uso == USO_CLASE) return cls;
+    return NULL;
+}
 
-    AtributoClase *a1 = c1->atributos;
-    AtributoClase *a2 = c2->atributos;
-    while (a1 != NULL && a2 != NULL) {
-        if (a1->tipo != a2->tipo) return false;
-        a1 = a1->siguiente;
-        a2 = a2->siguiente;
+static bool clase_ya_visitada(Simbolo **visitados, int cant, Simbolo *cls) {
+    for (int i = 0; i < cant; i++) {
+        if (visitados[i] == cls) return true;
+    }
+    return false;
+}
+
+static bool clase_hereda_de_rec(TablaSimbolos *ts, Simbolo *cls, Simbolo *objetivo, Simbolo **visitados, int *cant_vis) {
+    if (!ts || !cls || !objetivo) return false;
+    if (cls == objetivo) return true;
+    if (*cant_vis >= 64 || clase_ya_visitada(visitados, *cant_vis, cls)) return false;
+    visitados[(*cant_vis)++] = cls;
+
+    for (int p = 0; p < cls->cant_padres; p++) {
+        Simbolo *padre = buscar_clase_por_tipo(ts, cls->clases_padre[p]);
+        if (padre && clase_hereda_de_rec(ts, padre, objetivo, visitados, cant_vis)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool clase_hereda_de(TablaSimbolos *ts, Simbolo *cls, Simbolo *objetivo) {
+    Simbolo *visitados[64];
+    int cant_vis = 0;
+    return clase_hereda_de_rec(ts, cls, objetivo, visitados, &cant_vis);
+}
+
+static void recolectar_atributos_rec(
+    TablaSimbolos *ts,
+    Simbolo *cls,
+    AtributoClase **lista_attrs,
+    int *cant,
+    int max_attrs,
+    Simbolo **visitados,
+    int *cant_vis
+) {
+    if (!ts || !cls || !lista_attrs || !cant) return;
+    if (*cant_vis >= 64 || clase_ya_visitada(visitados, *cant_vis, cls)) return;
+    visitados[(*cant_vis)++] = cls;
+
+    for (int p = 0; p < cls->cant_padres; p++) {
+        Simbolo *padre = buscar_clase_por_tipo(ts, cls->clases_padre[p]);
+        if (padre) {
+            recolectar_atributos_rec(ts, padre, lista_attrs, cant, max_attrs, visitados, cant_vis);
+        }
+    }
+    for (AtributoClase *at = cls->atributos; at != NULL; at = at->siguiente) {
+        bool duplicado = false;
+        for (int k = 0; k < *cant; k++) {
+            if (strcmp(lista_attrs[k]->nombre, at->nombre) == 0) {
+                lista_attrs[k] = at;
+                duplicado = true;
+                break;
+            }
+        }
+        if (!duplicado && *cant < max_attrs) {
+            lista_attrs[(*cant)++] = at;
+        }
+    }
+}
+
+int recolectar_atributos_jerarquia(TablaSimbolos *ts, Simbolo *cls, AtributoClase **lista_attrs, int max_attrs) {
+    if (!ts || !cls || !lista_attrs || max_attrs <= 0) return 0;
+    int cant = 0;
+    Simbolo *visitados[64];
+    int cant_vis = 0;
+    recolectar_atributos_rec(ts, cls, lista_attrs, &cant, max_attrs, visitados, &cant_vis);
+    return cant;
+}
+
+bool clases_tienen_misma_estructura(TablaSimbolos *ts, Simbolo *c1, Simbolo *c2) {
+    if (!ts || !c1 || !c2) return false;
+    AtributoClase *a1[64];
+    AtributoClase *a2[64];
+    int n1 = recolectar_atributos_jerarquia(ts, c1, a1, 64);
+    int n2 = recolectar_atributos_jerarquia(ts, c2, a2, 64);
+    if (n1 != n2) return false;
+
+    for (int i = 0; i < n1; i++) {
+        if (a1[i]->tipo != a2[i]->tipo) return false;
     }
     return true;
 }
@@ -370,6 +450,7 @@ static bool buscar_miembro_en_clase_directa(TablaSimbolos *ts, Simbolo *cls, con
         if (strcmp(at->nombre, nombre) == 0) {
             if (res) {
                 res->nombre_clase_origen = cls->nombre_original ? cls->nombre_original : cls->lexema;
+                res->simbolo_clase_origen = cls;
                 res->tipo = at->tipo;
                 res->uso = USO_VARIABLE;
                 res->simbolo_metodo = NULL;
@@ -389,7 +470,8 @@ static bool buscar_miembro_en_clase_directa(TablaSimbolos *ts, Simbolo *cls, con
     if (metodo != NULL && metodo->uso == USO_FUNCION) {
         if (res) {
             res->nombre_clase_origen = cls->nombre_original ? cls->nombre_original : cls->lexema;
-            res->tipo = metodo->tipo_retorno;
+            res->simbolo_clase_origen = cls;
+            res->tipo = (metodo->tipo_retorno != TIPO_NO_ASIGNADO) ? metodo->tipo_retorno : metodo->tipo;
             res->uso = USO_FUNCION;
             res->simbolo_metodo = metodo;
         }
@@ -399,53 +481,96 @@ static bool buscar_miembro_en_clase_directa(TablaSimbolos *ts, Simbolo *cls, con
     return false;
 }
 
-bool resolver_miembro_herencia(TablaSimbolos *ts, Simbolo *cls, const char *nombre, int linea, ResultadoBusquedaMiembro *res_final) {
-    if (!cls) return false;
+/* Retorna: 0 = no encontrado, 1 = encontrado único, 2 = ambiguo */
+static int resolver_miembro_rec(
+    TablaSimbolos *ts,
+    Simbolo *cls,
+    const char *nombre,
+    ResultadoBusquedaMiembro *res_final,
+    const char **base1_out,
+    const char **base2_out,
+    Simbolo **visitados,
+    int *cant_vis
+) {
+    if (!cls || *cant_vis >= 64 || clase_ya_visitada(visitados, *cant_vis, cls)) return 0;
+    visitados[(*cant_vis)++] = cls;
 
-    /* Búsqueda directa en la clase */
     ResultadoBusquedaMiembro res_propia;
     if (buscar_miembro_en_clase_directa(ts, cls, nombre, &res_propia)) {
         if (res_final) *res_final = res_propia;
-        return true;
+        return 1;
     }
 
-    /* Búsqueda en clases base */
     if (cls->cant_padres == 0 || cls->clases_padre == NULL) {
-        registrar_error(
-            ETAPA_SEMANTICO,
-            linea,
-            "El miembro '%s' no está declarado en la clase '%s'.",
-            nombre,
-            cls->nombre_original ? cls->nombre_original : cls->lexema
-        );
-        return false;
+        return 0;
     }
 
-    char *primera_base = NULL;
-    char *segunda_base = NULL;
     int encontradas = 0;
     ResultadoBusquedaMiembro res_hallada;
+    const char *primera_base = NULL;
+    const char *segunda_base = NULL;
 
     for (int i = 0; i < cls->cant_padres; i++) {
-        const char *nom_padre = cls->clases_padre[i];
-        Simbolo *padre = buscar_identificador_semantico(ts, nom_padre);
-        if (!padre || padre->uso != USO_CLASE) {
-            continue;
-        }
+        Simbolo *padre = buscar_clase_por_tipo(ts, cls->clases_padre[i]);
+        if (!padre) continue;
 
         ResultadoBusquedaMiembro res_p;
-        if (buscar_miembro_en_clase_directa(ts, padre, nombre, &res_p)) {
-            encontradas++;
-            if (encontradas == 1) {
-                primera_base = padre->nombre_original ? padre->nombre_original : padre->lexema;
+        const char *b1 = NULL, *b2 = NULL;
+        Simbolo *vis_rama[64];
+        int cant_rama = *cant_vis;
+        memcpy(vis_rama, visitados, cant_rama * sizeof(Simbolo *));
+
+        int estado_p = resolver_miembro_rec(ts, padre, nombre, &res_p, &b1, &b2, vis_rama, &cant_rama);
+        if (estado_p == 2) {
+            if (base1_out) *base1_out = b1;
+            if (base2_out) *base2_out = b2;
+            return 2;
+        } else if (estado_p == 1) {
+            if (encontradas == 0) {
+                encontradas = 1;
                 res_hallada = res_p;
-            } else if (encontradas == 2) {
-                segunda_base = padre->nombre_original ? padre->nombre_original : padre->lexema;
+                primera_base = res_p.nombre_clase_origen;
+            } else if (res_p.simbolo_clase_origen != res_hallada.simbolo_clase_origen) {
+                encontradas++;
+                segunda_base = res_p.nombre_clase_origen;
             }
         }
     }
 
     if (encontradas > 1) {
+        if (base1_out) *base1_out = primera_base;
+        if (base2_out) *base2_out = segunda_base;
+        return 2;
+    }
+
+    if (encontradas == 1) {
+        if (res_final) *res_final = res_hallada;
+        return 1;
+    }
+
+    return 0;
+}
+
+bool resolver_miembro_herencia_silencioso(TablaSimbolos *ts, Simbolo *cls, const char *nombre, ResultadoBusquedaMiembro *res_final) {
+    if (!cls) return false;
+    Simbolo *visitados[64];
+    int cant_vis = 0;
+    return resolver_miembro_rec(ts, cls, nombre, res_final, NULL, NULL, visitados, &cant_vis) == 1;
+}
+
+bool resolver_miembro_herencia(TablaSimbolos *ts, Simbolo *cls, const char *nombre, int linea, ResultadoBusquedaMiembro *res_final) {
+    if (!cls) return false;
+
+    Simbolo *visitados[64];
+    int cant_vis = 0;
+    const char *primera_base = NULL;
+    const char *segunda_base = NULL;
+    int estado = resolver_miembro_rec(ts, cls, nombre, res_final, &primera_base, &segunda_base, visitados, &cant_vis);
+
+    if (estado == 1) {
+        return true;
+    }
+    if (estado == 2) {
         registrar_error(
             ETAPA_SEMANTICO,
             linea,
@@ -457,17 +582,22 @@ bool resolver_miembro_herencia(TablaSimbolos *ts, Simbolo *cls, const char *nomb
         return false;
     }
 
-    if (encontradas == 1) {
-        if (res_final) *res_final = res_hallada;
-        return true;
+    if (cls->cant_padres == 0 || cls->clases_padre == NULL) {
+        registrar_error(
+            ETAPA_SEMANTICO,
+            linea,
+            "El miembro '%s' no está declarado en la clase '%s'.",
+            nombre,
+            cls->nombre_original ? cls->nombre_original : cls->lexema
+        );
+    } else {
+        registrar_error(
+            ETAPA_SEMANTICO,
+            linea,
+            "El miembro '%s' no está declarado en la clase '%s' ni en sus clases heredadas.",
+            nombre,
+            cls->nombre_original ? cls->nombre_original : cls->lexema
+        );
     }
-
-    registrar_error(
-        ETAPA_SEMANTICO,
-        linea,
-        "El miembro '%s' no está declarado en la clase '%s' ni en sus clases heredadas.",
-        nombre,
-        cls->nombre_original ? cls->nombre_original : cls->lexema
-    );
     return false;
 }
