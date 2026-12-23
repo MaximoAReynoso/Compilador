@@ -1,0 +1,9 @@
+programa
+INTEGER a,b;
+BEGIN
+    a := 3$i;
+    b := 6$i;
+    if (a < b) pout("menor"); else pout("mayor"); end_if;
+    if (a > b) pout("mal"); else pout("bien"); end_if;
+    pout("fin");
+END;

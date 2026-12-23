@@ -1,0 +1,10 @@
+prog
+COMPTIME INTEGER x;
+INTEGER z;
+begin
+    x := 3$i;
+    if (x > 5$i) x := 10$i; end_if;
+    z := x;
+    pout(z);
+    pout("fin");
+end;

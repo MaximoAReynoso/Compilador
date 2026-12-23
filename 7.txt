@@ -1,0 +1,14 @@
+CLASS ca c1
+BEGIN
+    INTEGER x;
+    INTEGER z;
+END;
+ca o1;
+integer i;
+begin
+    i := 1$i;
+    o1[i] := 4$i;
+    pout(o1.x);
+    pout(o1.z);
+    pout("fin");
+end;

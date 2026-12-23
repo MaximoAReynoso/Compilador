@@ -1,0 +1,10 @@
+prog
+integer r;
+integer function f(integer p)
+begin
+    pout(p);
+end;
+begin
+    r := f(5$i)[1$i];
+    pout(r);
+end;

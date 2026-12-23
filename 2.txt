@@ -1,0 +1,7 @@
+programa
+INTEGER a;
+BEGIN
+    a := 3$i;
+    if (a < 5$i) pout("menor"); end_if;
+    from a := 1$i to 4$i by 1$i repeat pout(a);
+END;

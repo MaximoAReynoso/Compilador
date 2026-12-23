@@ -1,0 +1,17 @@
+prog
+CLASS ca c1
+BEGIN
+    INTEGER x;
+    INTEGER m(INTEGER p)
+    BEGIN
+        x := p;
+        ret(x);
+    END;
+END;
+ca o1;
+integer r;
+begin
+    r := o1.m(7$i)[1$i];
+    pout(r);
+    pout("fin");
+end;

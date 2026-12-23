@@ -1,0 +1,12 @@
+prog
+integer r;
+integer function f(integer p)
+begin
+    if (p > 1$i) ret(1$i); else ret(2$i); end_if;
+end;
+begin
+    r := f(5$i)[1$i];
+    pout(r);
+    r := f(0$i)[1$i];
+    pout(r);
+end;
